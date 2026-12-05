@@ -45,7 +45,10 @@ pub(crate) enum AccountPage {
     /// The confirmation of signing a session out.
     SignOut(String),
     Password,
+    Email,
+    Identities,
     CrossSigning,
+    Deactivate,
 }
 
 pub(crate) fn is_ref(s: &str) -> bool {
@@ -83,6 +86,14 @@ fn query_value(s: &str) -> String {
 impl Next {
     pub const ACCOUNT: Next = Next::Account(AccountPage::Overview);
 
+    pub(crate) fn authorization_request(&self) -> Option<&str> {
+        if let Self::Authorize(id) = self {
+            Some(id)
+        } else {
+            None
+        }
+    }
+
     pub fn parse(s: Option<&str>) -> Next {
         let Some(s) = s else {
             return Next::ACCOUNT;
@@ -101,7 +112,10 @@ impl Next {
             ("account", "profile") => Next::Account(AccountPage::Profile),
             ("account", "sessions") => Next::Account(AccountPage::Sessions),
             ("account", "password") => Next::Account(AccountPage::Password),
+            ("account", "email") => Next::Account(AccountPage::Email),
+            ("account", "identities") => Next::Account(AccountPage::Identities),
             ("account", "cross-signing") => Next::Account(AccountPage::CrossSigning),
+            ("account", "deactivate") => Next::Account(AccountPage::Deactivate),
             ("account", r) => match r.split_once(':') {
                 Some(("session", id)) => device(id, AccountPage::Session),
                 Some(("sign-out", id)) => device(id, AccountPage::SignOut),
@@ -122,7 +136,10 @@ impl Next {
                 AccountPage::Session(id) => format!("account:session:{id}"),
                 AccountPage::SignOut(id) => format!("account:sign-out:{id}"),
                 AccountPage::Password => "account:password".to_owned(),
+                AccountPage::Email => "account:email".to_owned(),
+                AccountPage::Identities => "account:identities".to_owned(),
                 AccountPage::CrossSigning => "account:cross-signing".to_owned(),
+                AccountPage::Deactivate => "account:deactivate".to_owned(),
             },
         }
     }
@@ -139,7 +156,10 @@ impl Next {
                 AccountPage::Session(id) => format!("account/session?device_id={}", enc(id)),
                 AccountPage::SignOut(id) => format!("account/sign-out?device_id={}", enc(id)),
                 AccountPage::Password => "account/password".to_owned(),
+                AccountPage::Email => "account/email".to_owned(),
+                AccountPage::Identities => "account/identities".to_owned(),
                 AccountPage::CrossSigning => "account/cross-signing".to_owned(),
+                AccountPage::Deactivate => "account/deactivate".to_owned(),
             },
         })
     }
@@ -175,6 +195,17 @@ fn login_page(
     username: Option<&str>,
     error: Option<&str>,
 ) -> Page {
+    let (username_label, recovery) = if state.host.account_email().is_some() {
+        (
+            "Username or verified email address",
+            format!(
+                "<p><a href=\"{}\">Forgot your password?</a></p>\n",
+                esc(&state.path("recover"))
+            ),
+        )
+    } else {
+        ("Username", String::new())
+    };
     let register = if state.config.registration {
         format!(
             "<p>No account yet? <a href=\"{}\">Create one</a>.</p>\n",
@@ -185,13 +216,14 @@ fn login_page(
     };
     let body = format!(
         "{alert}<form method=\"post\" action=\"{action}\">\n{csrf}{next}\
-         <label for=\"username\">Username</label>\n\
+         <label for=\"username\">{username_label}</label>\n\
          <input type=\"text\" id=\"username\" name=\"username\" value=\"{username}\" \
          autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\" required autofocus>\n\
          <label for=\"password\">Password</label>\n\
          <input type=\"password\" id=\"password\" name=\"password\" autocomplete=\"current-password\" required>\n\
          <div class=\"actions\"><button type=\"submit\">Sign in</button></div>\n</form>\n\
-         <p class=\"note\">Your username is the part of your Matrix ID between @ and :{server}.</p>\n{register}",
+         <p class=\"note\">Your username is the part of your Matrix ID between @ and :{server}.</p>\n{recovery}{register}{external}",
+        external = crate::oidc::provider_forms(state, csrf, next, false),
         alert = alert(error),
         action = esc(&state.path("login")),
         csrf = hidden("csrf", &csrf.token(state, "login")),
@@ -199,7 +231,10 @@ fn login_page(
         username = esc(username.unwrap_or("")),
         server = esc(&state.config.server_name),
     );
-    Page::new(format!("Sign in to {}", state.config.server_name), body).cookie(csrf.set.clone())
+    let mut page = Page::new(format!("Sign in to {}", state.config.server_name), body)
+        .cookie(csrf.set.clone());
+    page.forms_redirect_out = crate::oidc::enabled(state);
+    page
 }
 
 /// `GET /login`
@@ -247,15 +282,9 @@ pub(crate) async fn login_submit(
         .status(StatusCode::BAD_REQUEST)
         .render(&state);
     };
-    if state.limits.password_address.check(&peer.0).is_err()
-        || state
-            .limits
-            .password_user
-            .check(&username_key(username))
-            .is_err()
-    {
+    let limited = || {
         tracing::warn!("sign-in attempts over the rate limit");
-        return login_page(
+        login_page(
             &state,
             &csrf,
             &next,
@@ -263,11 +292,50 @@ pub(crate) async fn login_submit(
             Some("Too many attempts. Wait a minute and try again."),
         )
         .status(StatusCode::TOO_MANY_REQUESTS)
-        .render(&state);
+        .render(&state)
+    };
+    if state.limits.password_address.check(&peer.0).is_err() {
+        return limited();
     }
-    let user = match state.host.check_password(username, password).await {
-        Ok(Some(user)) => user,
-        Ok(None) => {
+    let address = crate::email::normalize_address(username);
+    let by_email = state.host.account_email().zip(address.as_deref());
+    let verified_id = if let Some((mail, address)) = by_email {
+        match mail.verified_user(address).await {
+            Ok(id) => id,
+            Err(e) => return host_failed(&state, e),
+        }
+    } else {
+        None
+    };
+    // All verified addresses of an account share the username's password-guess limit.
+    // An unknown mailbox still gets an ordinary password check, whose result is discarded.
+    let identifier = verified_id.as_deref().unwrap_or(username);
+    if state
+        .limits
+        .password_user
+        .check(&username_key(identifier))
+        .is_err()
+    {
+        return limited();
+    }
+    let checked = match state.host.account_email() {
+        Some(mail) => mail
+            .check_password_versioned(identifier, password)
+            .await
+            .map(|pair| pair.map(|(user, version)| (user, Some(version)))),
+        None => state
+            .host
+            .check_password(identifier, password)
+            .await
+            .map(|user| user.map(|user| (user, None))),
+    };
+    let (user, version) = match checked {
+        Ok(Some((user, version)))
+            if by_email.is_none() || verified_id.as_deref() == Some(&user.user_id) =>
+        {
+            (user, version)
+        }
+        Ok(_) => {
             tracing::info!("sign-in with a wrong username or password");
             return login_page(
                 &state,
@@ -281,7 +349,9 @@ pub(crate) async fn login_submit(
         }
         Err(e) => return host_failed(&state, e),
     };
-    match session::start(&state, &user.user_id).await {
+    match session::start_versioned(&state, &user.user_id, version, next.authorization_request())
+        .await
+    {
         Ok(cookie) => {
             tracing::info!(user_id = %user.user_id, "signed in");
             let mut resp = see_other(&next.path(&state));
@@ -322,21 +392,33 @@ fn register_page(
     username: Option<&str>,
     error: Option<&str>,
 ) -> Page {
+    let policy = &state.config.registration_policy;
+    let password_hint = if policy.minimum_password_length > 0 {
+        format!(
+            "<p class=\"note\">Use at least {} characters.</p>\n",
+            policy.minimum_password_length
+        )
+    } else {
+        String::new()
+    };
     let body = format!(
-        "{alert}<form method=\"post\" action=\"{action}\">\n{csrf}{next}\
+        "{alert}{mail_form}<form method=\"post\" action=\"{action}\">\n{csrf}{next}\
          <label for=\"username\">Username</label>\n\
          <input type=\"text\" id=\"username\" name=\"username\" value=\"{username}\" \
          autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\" required autofocus \
          aria-describedby=\"username-help\">\n\
-         <p class=\"note\" id=\"username-help\">Your Matrix ID will be @username:{server}.</p>\n\
+         <p class=\"note\" id=\"username-help\">Your Matrix ID will be @username:{server}.</p>\n{mail_inputs}\
          <label for=\"password\">Password</label>\n\
-         <input type=\"password\" id=\"password\" name=\"password\" autocomplete=\"new-password\" required>\n\
+         <input type=\"password\" id=\"password\" name=\"password\" autocomplete=\"new-password\" required>\n{password_hint}\
          <label for=\"password2\">Password again</label>\n\
          <input type=\"password\" id=\"password2\" name=\"password2\" autocomplete=\"new-password\" required>\n\
-         <div class=\"actions\"><button type=\"submit\">Create account</button></div>\n</form>\n\
+         {policy_fields}<div class=\"actions\"><button type=\"submit\">Create account</button></div>\n</form>\n\
          <p>Have an account? <a href=\"{login}\">Sign in</a>.</p>\n",
         alert = alert(error),
         action = esc(&state.path("register")),
+        mail_form = crate::registration_email::fields(state, csrf, next),
+        mail_inputs = crate::registration_email::inputs(state),
+        policy_fields = policy.fields(),
         csrf = hidden("csrf", &csrf.token(state, "register")),
         next = hidden("next", &next.encode()),
         username = esc(username.unwrap_or("")),
@@ -359,6 +441,9 @@ pub(crate) async fn register_form(
     let next = Next::parse(q.next.as_deref());
     if !state.config.registration {
         return see_other(&next.login_path(&state));
+    }
+    if let Some(page) = crate::captcha::gate(&state, &headers, &next).await {
+        return page;
     }
     let csrf = Csrf::of(&state, &headers);
     register_page(&state, &csrf, &next, None, None).render(&state)
@@ -396,6 +481,9 @@ pub(crate) async fn register_submit(
             StatusCode::BAD_REQUEST,
         );
     }
+    if let Some(page) = crate::captcha::gate(&state, &headers, &next).await {
+        return page;
+    }
     let (Some(username), Some(password)) = (username, form.get("password")) else {
         return refuse("Choose a username and a password.", StatusCode::BAD_REQUEST);
     };
@@ -410,6 +498,14 @@ pub(crate) async fn register_submit(
     }
     let localpart = username.trim().trim_start_matches('@');
     let localpart = localpart.split(':').next().unwrap_or(localpart).to_owned();
+    let mut evidence = match state
+        .config
+        .registration_policy
+        .check_registration(&localpart, password, &form)
+    {
+        Ok(proof) => proof,
+        Err(msg) => return refuse(&msg, StatusCode::BAD_REQUEST),
+    };
     match state.host.localpart_available(&localpart).await {
         Ok(Availability::Available) => {}
         Ok(Availability::Taken) => {
@@ -420,23 +516,63 @@ pub(crate) async fn register_submit(
         }
         Err(e) => return host_failed(&state, e),
     }
+    let verified_email = match crate::registration_email::verified(&state, &csrf, &form).await {
+        Ok(email) => email,
+        Err(HostError::Refused(reason)) => return refuse(&reason, StatusCode::BAD_REQUEST),
+        Err(e) => return host_failed(&state, e),
+    };
+    evidence.verified_email = verified_email.as_deref();
+    if let Some(page) = crate::captcha::consume(&state, &headers, &next).await {
+        return page;
+    }
+    let failed = |message: &str, status: StatusCode| {
+        let policy = &state.config.registration_policy;
+        if !policy.requires_email() && policy.captcha.is_none() {
+            return refuse(message, status);
+        }
+        let mut instructions = String::new();
+        if policy.captcha.is_some() {
+            instructions.push_str("<p>Complete the registration check again.</p>");
+        }
+        if policy.requires_email() {
+            instructions
+                .push_str("<p>Request a new email code before submitting the form again.</p>");
+        }
+        let body = format!(
+            "{}{instructions}<p><a href=\"{}\">Return to registration</a></p>",
+            alert(Some(message)),
+            esc(&next.register_path(&state))
+        );
+        Page::new("Registration could not be completed", body)
+            .status(status)
+            .render(&state)
+    };
     let user = match state
         .host
-        .create_user(NewUser {
-            localpart,
-            password: password.to_owned(),
-        })
+        .register_user(
+            NewUser {
+                localpart,
+                password: password.to_owned(),
+            },
+            evidence,
+        )
         .await
     {
         Ok(user) => user,
         Err(HostError::Taken) => {
-            return refuse("That username is taken.", StatusCode::BAD_REQUEST);
+            return failed("That username is taken.", StatusCode::BAD_REQUEST);
         }
-        Err(HostError::Refused(reason)) => return refuse(&reason, StatusCode::BAD_REQUEST),
-        Err(e) => return host_failed(&state, e),
+        Err(HostError::Refused(reason)) => return failed(&reason, StatusCode::BAD_REQUEST),
+        Err(e) => {
+            tracing::error!(error = %e, "account creation failed");
+            return failed(
+                "The server could not complete registration. Try again in a moment.",
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+        }
     };
     tracing::info!(user_id = %user.user_id, "account created");
-    match session::start(&state, &user.user_id).await {
+    match session::start(&state, &user.user_id, next.authorization_request()).await {
         Ok(cookie) => {
             let mut resp = see_other(&next.path(&state));
             resp.headers_mut().append(http::header::SET_COOKIE, cookie);
@@ -514,6 +650,7 @@ mod tests {
             AccountPage::Session("a/b+c:d&e=f".into()),
             AccountPage::SignOut("XYZ".into()),
             AccountPage::Password,
+            AccountPage::Email,
             AccountPage::CrossSigning,
         ] {
             let n = Next::Account(page);

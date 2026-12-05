@@ -77,7 +77,7 @@ pub(crate) fn is_device_id(id: &str) -> bool {
 
 /// Parses the scope a client asks for at login (authorization request, device
 /// authorization request).
-pub(crate) fn parse_login_scope(scope: &str) -> Result<MatrixScope, ScopeError> {
+pub(crate) fn parse_login_scope(scope: &str, allow_admin: bool) -> Result<MatrixScope, ScopeError> {
     let mut tokens: Vec<String> = Vec::new();
     let mut device_id: Option<String> = None;
     let mut api = false;
@@ -106,7 +106,7 @@ pub(crate) fn parse_login_scope(scope: &str) -> Result<MatrixScope, ScopeError> 
                 return Err(ScopeError::DeviceCount);
             }
             device_id = Some(id.to_owned());
-        } else {
+        } else if token != crate::ADMIN_SCOPE || !allow_admin {
             return Err(ScopeError::Unknown(token.to_owned()));
         }
         tokens.push(token.to_owned());
@@ -137,6 +137,10 @@ pub(crate) fn same_scope(a: &str, b: &str) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn parse_login_scope(scope: &str) -> Result<MatrixScope, ScopeError> {
+        super::parse_login_scope(scope, false)
+    }
 
     #[test]
     fn stable_scope() {

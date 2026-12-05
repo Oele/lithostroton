@@ -19,8 +19,8 @@ use serde::Deserialize;
 use crate::{
     client,
     form::Params,
-    host::{Device, HostError},
-    http_util::{Csrf, MONTHS, Peer, check_form, civil, see_other},
+    host::{AccountDeactivation, Device, HostError},
+    http_util::{Csrf, MONTHS, Peer, SESSION_COOKIE, check_form, civil, see_other, set_cookie},
     login::{AccountPage, Next, bad_form, host_failed, is_device_ref, unavailable, username_key},
     pages::{self, Page, alert, esc, hidden},
     session::{self, Current},
@@ -35,6 +35,7 @@ pub(crate) const ACTIONS: [&str; 5] = [
     "org.matrix.device_delete",
     "org.matrix.cross_signing_reset",
 ];
+pub(crate) const DEACTIVATE: &str = "org.matrix.account_deactivate";
 
 /// The longest display name accepted, in characters.
 const MAX_DISPLAY_NAME: usize = 256;
@@ -46,7 +47,7 @@ fn date(t: std::time::SystemTime) -> String {
 }
 
 /// The signed-in browser, or the redirect to the sign-in page that comes back to `page`.
-async fn signed_in(
+pub(crate) async fn signed_in(
     state: &AppState,
     headers: &HeaderMap,
     page: AccountPage,
@@ -80,12 +81,22 @@ fn nav(state: &AppState, csrf: &Csrf, current: &Current) -> String {
         )
     };
     format!(
-        "{whoami}<nav aria-label=\"Account\"><ul>{}{}{}{}{}</ul></nav>\n",
+        "{whoami}<nav aria-label=\"Account\"><ul>{}{}{}{}{}{email}{identities}</ul></nav>\n",
         link(AccountPage::Overview, "Overview"),
         link(AccountPage::Profile, "Profile"),
         link(AccountPage::Sessions, "Sessions"),
         link(AccountPage::Password, "Password"),
         link(AccountPage::CrossSigning, "Reset cross-signing"),
+        identities = if state.host.external_identities().is_some() {
+            link(AccountPage::Identities, "External sign-in")
+        } else {
+            String::new()
+        },
+        email = if state.host.account_email().is_some() {
+            link(AccountPage::Email, "Email addresses")
+        } else {
+            String::new()
+        },
         whoami = pages::signed_in_as(
             &current.user.user_id,
             &state.path("logout"),
@@ -95,7 +106,13 @@ fn nav(state: &AppState, csrf: &Csrf, current: &Current) -> String {
     )
 }
 
-fn page(state: &AppState, csrf: &Csrf, current: &Current, title: &str, body: String) -> Page {
+pub(crate) fn page(
+    state: &AppState,
+    csrf: &Csrf,
+    current: &Current,
+    title: &str,
+    body: String,
+) -> Page {
     Page::new(title, format!("{}{body}", nav(state, csrf, current))).cookie(csrf.set.clone())
 }
 
@@ -121,6 +138,11 @@ pub(crate) async fn overview(
             Some(AccountPage::Sessions)
         }
         (Some("org.matrix.cross_signing_reset"), _) => Some(AccountPage::CrossSigning),
+        (Some(DEACTIVATE), _)
+            if state.config.account_management && state.host.account_deactivation().is_some() =>
+        {
+            Some(AccountPage::Deactivate)
+        }
         _ => None,
     };
     if let Some(target) = target {
@@ -140,7 +162,7 @@ pub(crate) async fn overview(
         .unwrap_or_default();
     let signed_in_at =
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(current.session.authenticated_at);
-    let body = format!(
+    let mut body = format!(
         "<div class=\"card\"><p>Your Matrix ID is <strong class=\"uri\">{user}</strong>{name}.</p>\n\
          <p class=\"note\">You signed in to these pages on {at}.</p></div>\n\
          <p>Here you can change your display name, see the sessions signed in to your account \
@@ -149,6 +171,12 @@ pub(crate) async fn overview(
         user = esc(&current.user.user_id),
         at = esc(&date(signed_in_at)),
     );
+    if state.host.account_deactivation().is_some() {
+        body.push_str(&format!(
+            "<p><a href=\"{}\">Deactivate your account</a></p>\n",
+            esc(&account_path(&state, AccountPage::Deactivate))
+        ));
+    }
     page(&state, &csrf, &current, "Your account", body).render(&state)
 }
 
@@ -503,7 +531,7 @@ pub(crate) async fn password_form(State(state): State<AppState>, headers: Header
 
 /// Checks the password of the signed-in user, rate-limited like the sign-in form. `Err` is the
 /// message for the user.
-async fn confirm_password(
+pub(crate) async fn confirm_password(
     state: &AppState,
     peer: &Peer,
     user_id: &str,
@@ -557,6 +585,9 @@ pub(crate) async fn password_submit(
     };
     if form.get("new2") != Some(new) {
         return refuse("The new passwords are not the same.");
+    }
+    if let Some(message) = state.config.registration_policy.password_error(new) {
+        return refuse(&message);
     }
     match confirm_password(&state, &peer, &current.user.user_id, form.get("current")).await {
         Ok(()) => {}
@@ -626,6 +657,126 @@ async fn sign_out_everything(state: &AppState, user_id: &str) -> String {
              Sign them out on the {sessions_link} page.</p>\n"
         ),
     }
+}
+
+// ---- account deactivation ----
+
+async fn deactivation_session<'a>(
+    state: &'a AppState,
+    headers: &HeaderMap,
+) -> Result<(&'a dyn AccountDeactivation, Current), Response> {
+    let Some(host) = state.host.account_deactivation() else {
+        return Err(pages::error(
+            state,
+            StatusCode::NOT_FOUND,
+            "Not found",
+            "There is nothing here.",
+        ));
+    };
+    Ok((
+        host,
+        signed_in(state, headers, AccountPage::Deactivate).await?,
+    ))
+}
+
+fn deactivation_page(
+    state: &AppState,
+    csrf: &Csrf,
+    current: &Current,
+    error: Option<&str>,
+    erase: bool,
+) -> Page {
+    let body = format!(
+        "{alert}<p>Deactivating <strong>{user}</strong> ends all its sessions. You will no \
+         longer be able to sign in or register this Matrix ID again.</p>\n\
+         <form method=\"post\" action=\"{action}\">{csrf}\
+         <input type=\"text\" name=\"username\" value=\"{user}\" autocomplete=\"username\" hidden>\n\
+         <label for=\"password\">Your password, to confirm</label>\n\
+         <input type=\"password\" id=\"password\" name=\"password\" autocomplete=\"current-password\" required>\n\
+         <p class=\"check\"><input type=\"checkbox\" id=\"erase\" name=\"erase\" value=\"1\"{checked} \
+         aria-describedby=\"erase-help\"> <label for=\"erase\">Also request erasure of my content</label></p>\n\
+         <p class=\"note\" id=\"erase-help\">This server will hide your message content from people who \
+         join your rooms later. Existing members and other servers may keep copies.</p>\n\
+         <div class=\"actions\"><button type=\"submit\" class=\"danger\">Deactivate my account</button>\n\
+         <a href=\"{back}\">Keep my account</a></div></form>\n",
+        alert = alert(error),
+        user = esc(&current.user.user_id),
+        csrf = hidden(
+            "csrf",
+            &csrf.token(state, &format!("deactivate:{}", current.user.user_id))
+        ),
+        checked = if erase { " checked" } else { "" },
+        action = esc(&account_path(state, AccountPage::Deactivate)),
+        back = esc(&account_path(state, AccountPage::Overview)),
+    );
+    page(state, csrf, current, "Deactivate your account?", body)
+}
+
+pub(crate) async fn deactivate_form(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let (_, current) = match deactivation_session(&state, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    deactivation_page(&state, &Csrf::of(&state, &headers), &current, None, false).render(&state)
+}
+
+pub(crate) async fn deactivate_submit(
+    State(state): State<AppState>,
+    peer: Peer,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (host, current) = match deactivation_session(&state, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Ok(form) = Params::parse(&body) else {
+        return bad_form(&state);
+    };
+    let user_id = &current.user.user_id;
+    if !check_form(
+        &state,
+        &headers,
+        &format!("deactivate:{user_id}"),
+        form.get("csrf"),
+    ) {
+        return bad_form(&state);
+    }
+    let erase = match form.get("erase") {
+        Some("1") => true,
+        None => false,
+        Some(_) => return bad_form(&state),
+    };
+    match confirm_password(&state, &peer, user_id, form.get("password")).await {
+        Ok(()) => {}
+        Err(Ok(msg)) => {
+            return deactivation_page(
+                &state,
+                &Csrf::of(&state, &headers),
+                &current,
+                Some(msg),
+                erase,
+            )
+            .status(StatusCode::BAD_REQUEST)
+            .render(&state);
+        }
+        Err(Err(e)) => return host_failed(&state, e),
+    }
+    // Revoke browser sessions first, so a failed store write cannot leave any valid after
+    // the irreversible host operation. The host revokes device sessions in its transaction.
+    if session::invalidate_all(&state, user_id).await.is_err() {
+        return unavailable(&state);
+    }
+    if let Err(e) = host.deactivate_account(user_id, erase).await {
+        return host_failed(&state, e);
+    }
+    tracing::info!(user_id, "account deactivated");
+    Page::new(
+        "Account deactivated",
+        "<p>Your account has been deactivated and all its sessions have ended.</p>\n".to_owned(),
+    )
+    .cookie(Some(set_cookie(&state, SESSION_COOKIE, "", Some(0))))
+    .render(&state)
 }
 
 // ---- cross-signing reset ----

@@ -149,11 +149,43 @@ pub enum HostError {
     Failed(String),
 }
 
+/// Homeserver support for the Matrix `org.matrix.account_deactivate` account action.
+#[async_trait]
+pub trait AccountDeactivation: Send + Sync {
+    /// Deactivates the account and ends all its devices, access and refresh tokens. The host
+    /// must refuse sign-in and new sessions, including grants redeemed concurrently, remove
+    /// the account's verified addresses, and keep the Matrix ID reserved. If `erase` is set,
+    /// apply Matrix's content-erasure semantics (`POST /_matrix/client/v3/account/deactivate`).
+    /// A retry of a completed deactivation is harmless.
+    async fn deactivate_account(&self, user_id: &str, erase: bool) -> Result<(), HostError>;
+}
+
 /// The homeserver lithostroton runs in. Every method may be called concurrently.
 ///
 /// User IDs are full Matrix user IDs (`@alice:example.org`).
 #[async_trait]
 pub trait Host: Send + Sync + 'static {
+    /// Persistent links between a verified external identity and a local account.
+    fn external_identities(&self) -> Option<&dyn crate::ExternalIdentities> {
+        None
+    }
+
+    /// Enable administrative OAuth only when both the token issuer and the admin API
+    /// implement the policy in [`crate::AdminAuthorization`]. Disabled by default.
+    fn admin_authorization(&self) -> Option<&dyn crate::AdminAuthorization> {
+        None
+    }
+
+    /// Optional verified email sign-in, address management, and password recovery.
+    fn account_email(&self) -> Option<&dyn crate::AccountEmail> {
+        None
+    }
+
+    /// Provide this capability to enable deactivation on the account pages and in discovery.
+    fn account_deactivation(&self) -> Option<&dyn AccountDeactivation> {
+        None
+    }
+
     /// Checks a password. `username` is what the user typed: a localpart or a full user ID,
     /// which the host normalises as its password login does. `Some(user)` if the password
     /// is right and the user may sign in; `None` otherwise (wrong password, unknown user,
@@ -230,6 +262,31 @@ pub trait Host: Send + Sync + 'static {
     /// homeserver does not accept, with the reason.
     async fn create_user(&self, _new: NewUser) -> Result<User, HostError> {
         Err(HostError::Unsupported)
+    }
+
+    /// Return true when [`Host::register_user`] can atomically redeem an invitation,
+    /// record accepted terms, and bind a verified address as requested by the host's policy.
+    /// Default hosts support the original account-creation operation.
+    fn supports_registration_evidence(&self) -> bool {
+        false
+    }
+
+    /// Create an account with the supplied registration evidence in **one transaction**.
+    /// Verify that the invitation is live and has uses remaining, redeem one use, record
+    /// the accepted terms version and time, and attach the verified address only if it
+    /// is unclaimed. If any check fails, roll back the whole operation. Reject unknown,
+    /// expired or exhausted invitations with the same user-facing reason.
+    /// The default supports registrations that require no evidence.
+    async fn register_user(
+        &self,
+        new: NewUser,
+        evidence: crate::RegistrationEvidence<'_>,
+    ) -> Result<User, HostError> {
+        if evidence.token.is_some() || evidence.terms.is_some() || evidence.verified_email.is_some()
+        {
+            return Err(HostError::Unsupported);
+        }
+        self.create_user(new).await
     }
 
     /// Changes the user's password (the user gave the current one and lithostroton checked

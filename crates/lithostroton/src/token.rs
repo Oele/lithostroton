@@ -191,6 +191,8 @@ async fn authorization_code(
         &grant.user_id,
         &grant.device_id,
         &grant.scope,
+        grant.generation.as_deref(),
+        grant.credential_version.as_deref(),
     )
     .await?;
     let used = CodeUsed {
@@ -218,20 +220,43 @@ pub(crate) async fn start_session(
     user_id: &str,
     device_id: &str,
     scope: &str,
+    generation: Option<&str>,
+    credential_version: Option<&str>,
 ) -> Result<Tokens, OAuthError> {
+    if crate::session::generation(state, user_id).await?.as_deref() != generation {
+        return Err(OAuthError::invalid_grant(
+            "the approving session was revoked",
+        ));
+    }
     if state.host.user(user_id).await?.is_none() {
         return Err(OAuthError::invalid_grant("the user can no longer sign in"));
     }
-    Ok(state
-        .host
-        .create_session(NewSession {
-            user_id: user_id.to_owned(),
-            device_id: device_id.to_owned(),
-            client_id: client.client_id.clone(),
-            client_name: client.metadata.client_name.clone(),
-            scope: scope.to_owned(),
-        })
-        .await?)
+    let new = NewSession {
+        user_id: user_id.to_owned(),
+        device_id: device_id.to_owned(),
+        client_id: client.client_id.clone(),
+        client_name: client.metadata.client_name.clone(),
+        scope: scope.to_owned(),
+    };
+    if crate::admin::requested(scope) {
+        let admin = state
+            .host
+            .admin_authorization()
+            .ok_or_else(|| OAuthError::invalid_grant("administrator access is disabled"))?;
+        if state.host.account_email().is_some() != credential_version.is_some() {
+            return Err(OAuthError::invalid_grant("sign in again"));
+        }
+        return Ok(admin.create_admin_session(new, credential_version).await?);
+    }
+    match state.host.account_email() {
+        Some(mail) => {
+            let version =
+                credential_version.ok_or_else(|| OAuthError::invalid_grant("sign in again"))?;
+            Ok(mail.create_session_versioned(new, version).await?)
+        }
+        None if credential_version.is_none() => Ok(state.host.create_session(new).await?),
+        None => Err(OAuthError::invalid_grant("sign in again")),
+    }
 }
 
 async fn refresh_token(
@@ -277,7 +302,18 @@ async fn refresh_token(
             "a refresh keeps the scope of the session",
         ));
     }
-    let Some(tokens) = state.host.refresh_session(refresh).await? else {
+    let tokens = if crate::admin::requested(&scope) {
+        let admin = state
+            .host
+            .admin_authorization()
+            .ok_or_else(|| OAuthError::invalid_grant("administrator access is disabled"))?;
+        admin
+            .refresh_admin_session(refresh, &client.client_id)
+            .await?
+    } else {
+        state.host.refresh_session(refresh).await?
+    };
+    let Some(tokens) = tokens else {
         return Err(OAuthError::invalid_grant("the refresh token is not valid"));
     };
     Ok((tokens, scope))

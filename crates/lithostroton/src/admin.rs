@@ -1,0 +1,71 @@
+//! Additional scope for the homeserver admin API.
+
+use crate::{
+    HostError, NewSession, Tokens,
+    http_util::{Csrf, check_form},
+    pages::hidden,
+    state::AppState,
+};
+use async_trait::async_trait;
+use http::HeaderMap;
+
+/// Scope requested by administrative tools in addition to the Matrix API and device scopes.
+pub const ADMIN_SCOPE: &str = "urn:synapse:admin:*";
+
+/// Optional host operations for privileged OAuth sessions. Use a trusted client registration
+/// and the user's current administrative privileges to decide whether to authorize a pair.
+/// Check the current policy and the token's actual granted scope on **every admin API call**.
+/// Granting a role later must never elevate an ordinary session.
+#[async_trait]
+pub trait AdminAuthorization: Send + Sync {
+    /// May this active user give this particular client administrative access?
+    async fn allows(&self, user_id: &str, client_id: &str) -> Result<bool, HostError>;
+
+    /// In the same transaction as issuing the tokens, recheck user and client eligibility,
+    /// active account state, and the supplied credential version (when present).
+    /// Save the exact scope with the session. Refuse the entire grant if any check fails.
+    async fn create_admin_session(
+        &self,
+        new: NewSession,
+        credential_version: Option<&str>,
+    ) -> Result<Tokens, HostError>;
+
+    /// Refresh only a live administrative session of this client. Recheck user and client
+    /// policy and the session's scope atomically with rotation, including on retries.
+    async fn refresh_admin_session(
+        &self,
+        refresh_token: &str,
+        client_id: &str,
+    ) -> Result<Option<Tokens>, HostError>;
+}
+
+pub(crate) fn requested(scope: &str) -> bool {
+    scope.split(' ').any(|s| s == ADMIN_SCOPE)
+}
+
+pub(crate) async fn allowed(state: &AppState, user: &str, client: &str) -> Result<bool, HostError> {
+    match state.host.admin_authorization() {
+        Some(policy) => policy.allows(user, client).await,
+        None => Ok(false),
+    }
+}
+
+pub(crate) const WARNING: &str = "<p class=\"alert\"><strong>Administrator access requested.</strong> This application will be able to administer the homeserver on your behalf, including managing other users and rooms.</p>\n";
+
+/// Bind privileged consent to the displayed request and the account that read it.
+pub(crate) fn confirmation(state: &AppState, csrf: &Csrf, request: &str, user: &str) -> String {
+    hidden(
+        "admin_confirmation",
+        &csrf.token(state, &format!("admin:{request}:{user}")),
+    )
+}
+
+pub(crate) fn confirmed(
+    state: &AppState,
+    headers: &HeaderMap,
+    request: &str,
+    user: &str,
+    value: Option<&str>,
+) -> bool {
+    check_form(state, headers, &format!("admin:{request}:{user}"), value)
+}

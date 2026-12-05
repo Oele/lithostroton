@@ -48,7 +48,13 @@ const POLL_LENIENCY: Duration = Duration::from_secs(1);
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum GrantStatus {
     Pending,
-    Approved { user_id: String },
+    Approved {
+        user_id: String,
+        #[serde(default)]
+        generation: Option<String>,
+        #[serde(default)]
+        credential_version: Option<String>,
+    },
     Denied,
 }
 
@@ -138,7 +144,7 @@ async fn device_authorization(
     let Some(scope_str) = params.get("scope") else {
         return Err(OAuthError::invalid_scope("scope is required"));
     };
-    let scope = scope::parse_login_scope(scope_str)
+    let scope = scope::parse_login_scope(scope_str, state.host.admin_authorization().is_some())
         .map_err(|e| OAuthError::invalid_scope(e.to_string()))?;
 
     let ttl = state.config.lifetimes.device_code;
@@ -227,7 +233,11 @@ pub(crate) async fn device_code_grant(
             forget_poll(state, &key);
             Err(OAuthError::access_denied("The user denied access."))
         }
-        GrantStatus::Approved { user_id } => {
+        GrantStatus::Approved {
+            user_id,
+            generation,
+            credential_version,
+        } => {
             // taken: of two polls at once, one gets the tokens
             if state
                 .store
@@ -238,8 +248,16 @@ pub(crate) async fn device_code_grant(
                 return Err(OAuthError::invalid_grant("the device code is not valid"));
             }
             forget_poll(state, &key);
-            let tokens =
-                start_session(state, client, &user_id, &grant.device_id, &grant.scope).await?;
+            let tokens = start_session(
+                state,
+                client,
+                &user_id,
+                &grant.device_id,
+                &grant.scope,
+                generation.as_deref(),
+                credential_version.as_deref(),
+            )
+            .await?;
             tracing::info!(
                 client_id = %client.client_id,
                 user_id = %user_id,
@@ -363,7 +381,7 @@ pub(crate) async fn link_form(
     let Some(code) = normalize_user_code(&typed) else {
         return invalid();
     };
-    let (_, read) = match pending_grant(&state, &code).await {
+    let (key, read) = match pending_grant(&state, &code).await {
         Ok(Some(g)) => g,
         Ok(None) => return invalid(),
         Err(_) => return unavailable(&state),
@@ -385,6 +403,15 @@ pub(crate) async fn link_form(
         Err(e) => return host_failed(&state, e),
     };
     let csrf = Csrf::of(&state, &headers);
+    let admin = crate::admin::requested(&grant.scope);
+    let eligible = if admin {
+        match crate::admin::allowed(&state, &current.user.user_id, &client.client_id).await {
+            Ok(p) => p,
+            Err(_) => return unavailable(&state),
+        }
+    } else {
+        true
+    };
     let body = format!(
         "{whoami}<p>A device asks to sign in to your Matrix account.</p>\n\
          <div class=\"card\"><p>Check that the device shows this code:</p>\n\
@@ -393,13 +420,13 @@ pub(crate) async fn link_form(
          <ul><li>read and send your messages, and everything else your account can do on \
          {server}, for as long as it stays signed in,</li>\n\
          <li>as a new session with the device ID <strong class=\"uri\">{device}</strong>.</li></ul>\n\
-         {replace}\
+         {replace}{admin_warning}{unavailable_warning}\
          <p><strong>Only allow it if the device is in front of you and you started signing it in \
          yourself.</strong> Nobody else needs this code: if someone sent you this link or the \
          code, deny.</p>\n\
          <div class=\"actions\">\n\
-         <form method=\"post\" action=\"{action}\">{csrf}{codefield}{allow}\
-         <button type=\"submit\">Allow</button></form>\n\
+         <form method=\"post\" action=\"{action}\">{csrf}{codefield}{allow}{confirmation}\
+         <button type=\"submit\"{disabled}>{button}</button></form>\n\
          <form method=\"post\" action=\"{action}\">{csrf}{codefield}{deny}\
          <button type=\"submit\" class=\"secondary\">Deny</button></form>\n</div>\n",
         whoami = pages::signed_in_as(
@@ -419,6 +446,23 @@ pub(crate) async fn link_form(
             ""
         },
         action = esc(&state.path("link")),
+        admin_warning = if admin { crate::admin::WARNING } else { "" },
+        unavailable_warning = if eligible {
+            ""
+        } else {
+            "<p>Your account cannot grant this application administrator access.</p>"
+        },
+        confirmation = if admin && eligible {
+            crate::admin::confirmation(&state, &csrf, &key, &current.user.user_id)
+        } else {
+            String::new()
+        },
+        disabled = if eligible { "" } else { " disabled" },
+        button = if admin {
+            "Allow administrator access"
+        } else {
+            "Allow"
+        },
         csrf = hidden("csrf", &csrf.token(&state, "link")),
         codefield = hidden("code", &code),
         allow = hidden("action", "allow"),
@@ -481,11 +525,28 @@ pub(crate) async fn link_submit(
         Ok(None) => return gone(),
         Err(_) => return unavailable(&state),
     };
-    let allow = form.get("action") == Some("allow");
     let mut grant = read.value.clone();
+    let mut allow = form.get("action") == Some("allow");
+    if allow && crate::admin::requested(&grant.scope) {
+        allow = match crate::admin::allowed(&state, &current.user.user_id, &grant.client_id).await {
+            Ok(eligible) => {
+                eligible
+                    && crate::admin::confirmed(
+                        &state,
+                        &headers,
+                        &key,
+                        &current.user.user_id,
+                        form.get("admin_confirmation"),
+                    )
+            }
+            Err(_) => return unavailable(&state),
+        };
+    }
     grant.status = if allow {
         GrantStatus::Approved {
             user_id: current.user.user_id.clone(),
+            generation: current.session.generation.clone(),
+            credential_version: current.session.credential_version.clone(),
         }
     } else {
         GrantStatus::Denied
@@ -524,7 +585,7 @@ pub(crate) async fn link_submit(
         );
         Page::new(
             "The device was not signed in",
-            "<p>You denied access. The device cannot use your account.</p>\n".to_owned(),
+            "<p>Access was denied. The device cannot use your account.</p>\n".to_owned(),
         )
         .render(&state)
     }

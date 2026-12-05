@@ -23,6 +23,10 @@ pub struct Config {
     pub secret_key: Option<[u8; 32]>,
     /// Whether users can create an account (`prompt=create`). Off by default.
     pub registration: bool,
+    /// Optional invitation, mailbox, CAPTCHA, password and consent requirements.
+    pub registration_policy: crate::RegistrationPolicy,
+    /// External OpenID Connect providers, identified by unique path-safe IDs.
+    pub oidc_providers: Vec<crate::OidcProvider>,
     /// Whether the device authorization grant (RFC 8628) is offered. On by default.
     pub device_authorization: bool,
     /// Whether the account pages are served and advertised (`account_management_uri`). On by
@@ -49,6 +53,8 @@ impl Config {
             server_name: server_name.into(),
             secret_key: None,
             registration: false,
+            registration_policy: crate::RegistrationPolicy::default(),
+            oidc_providers: Vec::new(),
             device_authorization: true,
             account_management: true,
             cors: true,
@@ -97,6 +103,8 @@ impl Default for RendezvousConfig {
 /// How long things live.
 #[derive(Clone, Debug)]
 pub struct Lifetimes {
+    /// A verification or password recovery code delivered by email. Fifteen minutes.
+    pub email_code: Duration,
     /// An authorization code, from the redirect to the client until the client exchanges it.
     /// Clients exchange it at once; RFC 6749 allows at most ten minutes. Two minutes.
     pub authorization_code: Duration,
@@ -114,6 +122,7 @@ pub struct Lifetimes {
 impl Default for Lifetimes {
     fn default() -> Lifetimes {
         Lifetimes {
+            email_code: Duration::from_secs(15 * 60),
             authorization_code: Duration::from_secs(120),
             authorization_request: Duration::from_secs(30 * 60),
             device_code: Duration::from_secs(10 * 60),
@@ -146,6 +155,9 @@ impl RateLimit {
 /// count per /64.
 #[derive(Clone, Debug)]
 pub struct RateLimits {
+    /// Email code requests per client IP and per recipient, shared across email flows.
+    pub mail_per_ip: RateLimit,
+    pub mail_per_recipient: RateLimit,
     /// Password checks per client address (the sign-in form, the password change).
     pub password_per_address: RateLimit,
     /// Password checks per username, whatever the address: against guessing one account's
@@ -181,6 +193,8 @@ impl RateLimits {
     pub fn unlimited() -> RateLimits {
         let u = RateLimit::unlimited();
         RateLimits {
+            mail_per_ip: u,
+            mail_per_recipient: u,
             password_per_address: u,
             password_per_user: u,
             token_per_address: u,
@@ -200,6 +214,8 @@ impl Default for RateLimits {
     fn default() -> RateLimits {
         let s = Duration::from_secs;
         RateLimits {
+            mail_per_ip: RateLimit::new(10, s(60)),
+            mail_per_recipient: RateLimit::new(3, s(300)),
             password_per_address: RateLimit::new(10, s(6)),
             password_per_user: RateLimit::new(5, s(12)),
             token_per_address: RateLimit::new(100, Duration::from_millis(500)),
@@ -218,6 +234,10 @@ impl Default for RateLimits {
 /// Why a configuration cannot be used.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    #[error("invalid external OpenID provider: {0}")]
+    Oidc(&'static str),
+    #[error("invalid registration policy: {0}")]
+    RegistrationPolicy(&'static str),
     #[error("the issuer must use https (http only on a loopback host): {0}")]
     IssuerScheme(String),
     #[error("the issuer must have a host, and no user, password, query or fragment: {0}")]
@@ -245,6 +265,14 @@ pub(crate) struct Issuer {
 
 impl Config {
     pub(crate) fn validate(&self) -> Result<Issuer, ConfigError> {
+        self.registration_policy.validate()?;
+        let mut providers = std::collections::HashSet::new();
+        for provider in &self.oidc_providers {
+            provider.validate(&self.issuer).map_err(ConfigError::Oidc)?;
+            if !providers.insert(&provider.id) {
+                return Err(ConfigError::Oidc("provider IDs must be unique"));
+            }
+        }
         let u = &self.issuer;
         let shown = u.as_str().to_owned();
         if u.cannot_be_a_base()
@@ -266,6 +294,7 @@ impl Config {
         }
         let l = &self.lifetimes;
         for (d, name) in [
+            (l.email_code, "the email code lifetime"),
             (l.authorization_code, "the authorization code lifetime"),
             (
                 l.authorization_request,

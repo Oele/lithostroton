@@ -35,6 +35,15 @@ authorization side of it.
   with sign-out, password change, and the confirmation of a cross-signing reset that the
   `m.oauth` stage of User-Interactive Authentication sends users to. The specification's
   `action` and `device_id` parameters lead to the right page.
+- Optional account deactivation (`org.matrix.account_deactivate`): return the host's
+  `AccountDeactivation` implementation from `Host::account_deactivation` to advertise
+  the action. The user confirms with their password and can request content erasure.
+- Verified email addresses, email sign-in and password recovery when the homeserver
+  provides `Host::account_email`. Users manage addresses at `account/email` and enter
+  recovery codes at `recover`. The host queues delivery, owns verified addresses,
+  consumes the expiring proofs and revokes devices on a successful reset.
+- External OpenID Connect sign-in for existing accounts. Users manage their linked
+  identities at `account/identities`.
 
 ## How it fits in a homeserver
 
@@ -46,6 +55,15 @@ the homeserver issues the tokens, its own token check accepts them.
 lithostroton's own state (registered clients, sign-ins in progress, browser sessions) goes in a
 `Store`: a small key-value interface a homeserver keeps in one table of its database, or
 `MemoryStore`.
+
+To support OAuth sign-in for administrative tools, implement `AdminAuthorization` and
+return it from `Host::admin_authorization`. A tool requests `urn:synapse:admin:*` together
+with its normal Matrix API and device scopes. Code and device sign-in show a separate
+administrator-access warning and require explicit consent. The host checks the user and
+client when approving the request, issuing tokens and rotating them. Its admin API must
+check each token's granted scope, client and current permission before performing the
+requested operation. A normal OAuth session stays an ordinary session even for a server
+administrator. Hosts without this capability reject the scope.
 
 ```rust
 let config = lithostroton::Config::new(
@@ -62,6 +80,43 @@ let app = axum::Router::new()
 
 `Embedded::client_router()` has the rendezvous endpoints at their `/_matrix/client/...` paths,
 for the homeserver to merge into its own routes.
+
+Self-registration is off by default. When enabled with `Config::registration`,
+`Config::registration_policy` can require an invitation, a verified mailbox, a CAPTCHA,
+a minimum password length and agreement to a particular version of the server's terms.
+The username lists match exact localparts. The email lists match exact addresses or
+`@domain` (all addresses at that domain) and require mailbox verification at registration.
+Usernames, domain names and bans ignore ASCII case. An exact allowed mailbox preserves
+case before the `@`, and a ban overrides an allowance. Email restrictions
+also apply when adding an address to an existing account. The password minimum applies to
+registration, changes and recovery, alongside the host's password policy.
+
+To enable an external OpenID Connect provider, add an `OidcProvider` to
+`Config::oidc_providers` and implement `Host::external_identities`. Register the
+exact callback URL `<issuer>oidc/<provider-id>/callback` with that provider.
+For example, for an issuer at `https://matrix.example.org/auth/` and provider
+ID `work`, the callback is `https://matrix.example.org/auth/oidc/work/callback`.
+Lithostroton discovers the configured provider, uses authorization code with PKCE
+and verifies the signed ID token. The host stores a unique mapping from the external
+issuer and subject to an active Matrix account. Users can link or disconnect a
+provider from their account page after confirming their local password. Hosts can
+also provision a mapping for an existing account.
+
+For a hosted CAPTCHA widget, set `registration_policy.captcha` to a
+`CaptchaConfig::new(provider, site_key, secret)?`. Choose `CaptchaProvider::Turnstile`,
+`CaptchaProvider::Hcaptcha` or `CaptchaProvider::RecaptchaV2` and register the issuer's
+hostname with that provider. The challenge page loads the provider's widget and checks
+its response using the provider's HTTPS verification service. The password form is served
+on a separate page. Hosts that provide their own verification transport can use
+`CaptchaConfig::with_verifier`.
+
+Implement `Host::register_user` and return true from `Host::supports_registration_evidence`
+to redeem an invitation, record the accepted terms version
+and timestamp, bind the verified email address and create the user in one database
+transaction. The host manages invitation issuance, use counts and expiry. The default
+implementation continues to call `Host::create_user` when the request contains none of
+this evidence. The `testing::MemoryHost` implementation covers these requirements for labs.
+Startup checks that the configured self-registration requirements are supported by the host.
 
 `lithostroton::testing` (feature `testing`) has an in-memory `Host` and `check_host`, a suite
 of checks a homeserver can run against its own `Host` implementation.

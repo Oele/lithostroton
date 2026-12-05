@@ -34,6 +34,8 @@ pub(crate) struct Inner {
 }
 
 pub(crate) struct Limits {
+    pub mail_ip: Limiter,
+    pub mail_recipient: Limiter,
     pub password_address: Limiter,
     pub password_user: Limiter,
     pub token: Limiter,
@@ -65,6 +67,8 @@ impl Inner {
         let r = &config.rate_limits;
         let c = || config.clock.clone();
         let limits = Limits {
+            mail_ip: Limiter::new(r.mail_per_ip, c()),
+            mail_recipient: Limiter::new(r.mail_per_recipient, c()),
             password_address: Limiter::new(r.password_per_address, c()),
             password_user: Limiter::new(r.password_per_user, c()),
             token: Limiter::new(r.token_per_address, c()),

@@ -10,7 +10,7 @@ use http::{HeaderValue, header};
 use serde_json::{Value, json};
 
 use crate::{
-    account::ACTIONS,
+    account::{ACTIONS, DEACTIVATE},
     client::{GRANT_AUTHORIZATION_CODE, GRANT_DEVICE_CODE, GRANT_REFRESH_TOKEN},
     scope::API_SCOPES,
     state::{AppState, Inner},
@@ -20,6 +20,10 @@ pub(crate) fn metadata(state: &Inner) -> Value {
     let mut grant_types = vec![GRANT_AUTHORIZATION_CODE, GRANT_REFRESH_TOKEN];
     if state.config.device_authorization {
         grant_types.push(GRANT_DEVICE_CODE);
+    }
+    let mut scopes = API_SCOPES.to_vec();
+    if state.host.admin_authorization().is_some() {
+        scopes.push(crate::ADMIN_SCOPE);
     }
     let mut m = json!({
         "issuer": state.issuer.url,
@@ -33,7 +37,7 @@ pub(crate) fn metadata(state: &Inner) -> Value {
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
         "revocation_endpoint_auth_methods_supported": ["none"],
-        "scopes_supported": API_SCOPES,
+        "scopes_supported": scopes,
         "authorization_response_iss_parameter_supported": true,
     });
     if state.config.device_authorization {
@@ -44,7 +48,11 @@ pub(crate) fn metadata(state: &Inner) -> Value {
     }
     if state.config.account_management {
         m["account_management_uri"] = json!(state.url("account/"));
-        m["account_management_actions_supported"] = json!(ACTIONS);
+        let mut actions = ACTIONS.to_vec();
+        if state.host.account_deactivation().is_some() {
+            actions.push(DEACTIVATE);
+        }
+        m["account_management_actions_supported"] = json!(actions);
     }
     m
 }

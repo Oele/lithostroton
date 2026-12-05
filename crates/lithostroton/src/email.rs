@@ -1,0 +1,475 @@
+//! Verified email addresses, password sign-in by email, and account recovery.
+
+use std::{fmt, time::SystemTime};
+
+use async_trait::async_trait;
+use axum::{body::Bytes, extract::State, response::Response};
+use http::{HeaderMap, StatusCode};
+
+use crate::{
+    account, crypto,
+    form::Params,
+    host::HostError,
+    http_util::{Csrf, Peer, check_form, see_other},
+    login::{AccountPage, bad_form, unavailable},
+    pages::{self, Page, esc, hidden},
+    session,
+    state::AppState,
+};
+
+/// A message for delivery through the homeserver's mail queue. The URL opens a form.
+/// The user pastes the code into it. Keep the code out of URLs, logs and database proofs.
+#[derive(Clone)]
+pub struct EmailCode {
+    pub code: String,
+    pub page: String,
+    pub expires_at: SystemTime,
+}
+
+impl EmailCode {
+    pub(crate) fn new(state: &AppState, page: &str) -> Self {
+        Self {
+            code: crypto::random_secret(),
+            page: state.url(page),
+            expires_at: state.now() + state.config.lifetimes.email_code,
+        }
+    }
+
+    /// The digest to retain for verification. A database proof cannot be presented in a form.
+    pub fn digest(&self) -> String {
+        crypto::secret_key(&self.code)
+    }
+}
+
+impl fmt::Debug for EmailCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmailCode")
+            .field("code", &"<redacted>")
+            .field("page", &self.page)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Tell the recipient which operation generated the verification code.
+#[derive(Clone, Copy, Debug)]
+pub enum EmailVerification<'a> {
+    /// Add this address to the specified signed-in Matrix account.
+    Account(&'a str),
+    /// Verify the address before a new account is created.
+    Registration,
+}
+
+/// The account database and delivery queue for email. Implement this and return it from
+/// [`crate::Host::account_email`] to enable the email forms and sign-in.
+///
+/// Every address passed in is normalized by lithostroton. Give a verified address at
+/// most one owner across all users. Locked and deactivated users cannot use these flows.
+/// Revoke outstanding proofs on password changes (including through other APIs), address
+/// removal, and deactivation. Deactivation must also release the user's addresses.
+#[async_trait]
+pub trait AccountEmail: Send + Sync {
+    /// Check the password and read the credential version in the same database snapshot.
+    /// Rotate this opaque version atomically when changing a password or deactivating a user.
+    async fn check_password_versioned(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<Option<(crate::User, String)>, HostError>;
+
+    /// Current credential version of an active user. None for a locked or missing user.
+    async fn credential_version(&self, user_id: &str) -> Result<Option<String>, HostError>;
+
+    /// Check the credential version and create the device/tokens in the same transaction.
+    async fn create_session_versioned(
+        &self,
+        new: crate::NewSession,
+        version: &str,
+    ) -> Result<crate::Tokens, HostError>;
+
+    /// The verified addresses of this user.
+    async fn addresses(&self, user_id: &str) -> Result<Vec<String>, HostError>;
+
+    /// The full Matrix ID of the active owner of this verified address, for sign-in.
+    async fn verified_user(&self, address: &str) -> Result<Option<String>, HostError>;
+
+    /// Queue the verification message. For an existing account, bind the code digest
+    /// to the user and address with its expiry, replacing any previous proof for the
+    /// same pair. For registration, the calling registration flow handles the proof.
+    async fn enqueue_verification(
+        &self,
+        address: &str,
+        purpose: EmailVerification<'_>,
+        code: &EmailCode,
+    ) -> Result<(), HostError>;
+
+    /// Atomically consume the matching verification proof and attach an unclaimed
+    /// address to the same active user. Return false for a missing, expired or used
+    /// proof, or when another account already owns this address.
+    async fn confirm_address(
+        &self,
+        user_id: &str,
+        address: &str,
+        digest: &str,
+        now: SystemTime,
+    ) -> Result<bool, HostError>;
+
+    /// Remove only this user's address and invalidate proofs for it.
+    async fn remove_address(&self, user_id: &str, address: &str) -> Result<(), HostError>;
+
+    /// Queue a recovery request. Return the same result for unknown and known addresses
+    /// and keep SMTP delivery off the request path. Only an active, verified owner may
+    /// receive a code. Bind the digest to that account, address and current credentials
+    /// before delivery; replace previous reset codes for that account.
+    async fn enqueue_reset(&self, address: &str, code: &EmailCode) -> Result<(), HostError>;
+
+    /// Atomically claim this live reset code once and return the active user's full ID.
+    /// Check that the address is still verified for that account and the credentials
+    /// still match the generation at issuance. A failed claim returns None.
+    async fn claim_reset(&self, digest: &str, now: SystemTime)
+    -> Result<Option<String>, HostError>;
+
+    /// Atomically recheck expiry, ownership, active status, current credentials, and
+    /// the claim above. Set the password, invalidate outstanding proofs, and revoke
+    /// all devices and access/refresh tokens. Return false for an obsolete claim.
+    async fn reset_password(
+        &self,
+        user_id: &str,
+        digest: &str,
+        new_password: &str,
+        now: SystemTime,
+    ) -> Result<bool, HostError>;
+}
+
+/// An SMTP dot-atom mailbox. RFC 5321 preserves local-part case; only DNS labels fold.
+pub(crate) fn normalize_address(raw: &str) -> Option<String> {
+    let value = raw.trim_matches(' ');
+    let (local, domain) = value.split_once('@')?;
+    let atom = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b);
+    if value.len() > 254
+        || local.len() > 64
+        || local
+            .split('.')
+            .any(|p| p.is_empty() || !p.bytes().all(atom))
+        || domain.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return None;
+    }
+    Some(format!("{local}@{}", domain.to_ascii_lowercase()))
+}
+
+pub(crate) fn allow_mail(state: &AppState, peer: &Peer, address: &str) -> bool {
+    state.limits.mail_ip.check(&peer.0).is_ok()
+        && state
+            .limits
+            .mail_recipient
+            .check(&crypto::secret_key(&address.to_ascii_lowercase()))
+            .is_ok()
+}
+
+fn proof_digest(form: &Params) -> Option<String> {
+    let code = form.get("code")?.trim();
+    (code.len() == 43 && crate::login::is_ref(code)).then(|| crypto::secret_key(code))
+}
+
+fn missing(state: &AppState) -> Response {
+    pages::error(
+        state,
+        StatusCode::NOT_FOUND,
+        "Not found",
+        "There is nothing here.",
+    )
+}
+
+fn refused(state: &AppState, message: &str) -> Response {
+    pages::error(state, StatusCode::BAD_REQUEST, "Check the form", message)
+}
+
+/// GET /account/email
+pub(crate) async fn address_form(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(mail) = state.host.account_email() else {
+        return missing(&state);
+    };
+    let current = match account::signed_in(&state, &headers, AccountPage::Email).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let addresses = match mail.addresses(&current.user.user_id).await {
+        Ok(a) => a,
+        Err(_) => return unavailable(&state),
+    };
+    let csrf = Csrf::of(&state, &headers);
+    let path = esc(&state.path("account/email"));
+    let token = hidden("csrf", &csrf.token(&state, "account_email"));
+    let password = "<label>Current password<input type=\"password\" name=\"current\" autocomplete=\"current-password\" required></label>";
+    let address = "<label>Email address<input type=\"email\" name=\"address\" autocomplete=\"email\" required></label>";
+    let remove = if addresses.is_empty() {
+        "<p>You have no verified email addresses.</p>".to_owned()
+    } else {
+        let options: String = addresses
+            .iter()
+            .map(|a| format!("<option>{}</option>", esc(a)))
+            .collect();
+        format!(
+            "<form method=\"post\" action=\"{path}\">{token}{}\n\
+            <label>Verified email addresses<select name=\"address\" required>{options}</select></label>\n\
+            {password}<button type=\"submit\">Remove selected address</button></form>",
+            hidden("action", "remove")
+        )
+    };
+    let body = format!(
+        "{remove}\n<h2>Add an address</h2><p>A verified address lets you sign in and recover your account.</p>\n\
+         <form method=\"post\" action=\"{path}\">{token}{send}{address}{password}\n\
+         <button type=\"submit\">Send verification code</button></form>\n\
+         <h2>Verify an address</h2><form method=\"post\" action=\"{path}\">{token}{verify}{address}\n\
+         <label>Verification code<input name=\"code\" autocomplete=\"one-time-code\" required></label>\n\
+         {password}<button type=\"submit\">Verify email address</button></form>",
+        send = hidden("action", "send"),
+        verify = hidden("action", "verify"),
+    );
+    account::page(&state, &csrf, &current, "Email addresses", body).render(&state)
+}
+
+/// POST /account/email
+pub(crate) async fn address_submit(
+    State(state): State<AppState>,
+    peer: Peer,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(mail) = state.host.account_email() else {
+        return missing(&state);
+    };
+    let current = match account::signed_in(&state, &headers, AccountPage::Email).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let Ok(form) = Params::parse(&body) else {
+        return bad_form(&state);
+    };
+    if !check_form(&state, &headers, "account_email", form.get("csrf")) {
+        return bad_form(&state);
+    }
+    let Some(address) = form.get("address").and_then(normalize_address) else {
+        return refused(&state, "Enter a valid email address.");
+    };
+    let user_id = &current.user.user_id;
+    if matches!(form.get("action"), Some("send" | "verify"))
+        && !state.config.registration_policy.email_allowed(&address)
+    {
+        return refused(&state, "This server does not accept that email address.");
+    }
+    match account::confirm_password(&state, &peer, user_id, form.get("current")).await {
+        Ok(()) => {}
+        Err(Ok(message)) => return refused(&state, message),
+        Err(Err(_)) => return unavailable(&state),
+    }
+    match form.get("action") {
+        Some("send") => {
+            if !allow_mail(&state, &peer, &address) {
+                return pages::error(
+                    &state,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many requests",
+                    "Wait a few minutes before requesting another code.",
+                );
+            }
+            let code = EmailCode::new(&state, "account/email");
+            if mail
+                .enqueue_verification(&address, EmailVerification::Account(user_id), &code)
+                .await
+                .is_err()
+            {
+                return unavailable(&state);
+            }
+            let body = format!(
+                "<p>Check your inbox, then enter the code on the <a href=\"{}\">email addresses page</a>.</p>",
+                esc(&state.path("account/email"))
+            );
+            Page::new("Verify your address", body).render(&state)
+        }
+        Some("verify") => {
+            let Some(digest) = proof_digest(&form) else {
+                return refused(&state, "The verification code is invalid or has expired.");
+            };
+            match mail
+                .confirm_address(user_id, &address, &digest, state.now())
+                .await
+            {
+                Ok(true) => see_other(&state.path("account/email")),
+                Ok(false) => refused(
+                    &state,
+                    "The address could not be verified. Check the code or request a new one.",
+                ),
+                Err(_) => unavailable(&state),
+            }
+        }
+        Some("remove") => match mail.remove_address(user_id, &address).await {
+            Ok(()) => see_other(&state.path("account/email")),
+            Err(_) => unavailable(&state),
+        },
+        _ => bad_form(&state),
+    }
+}
+
+fn recovery_page(state: &AppState, headers: &HeaderMap, message: &str) -> Response {
+    let csrf = Csrf::of(state, headers);
+    let body = format!(
+        "<p>{message}</p><form method=\"post\" action=\"{path}\">{token}{request}\n\
+         <label>Verified email address<input type=\"email\" name=\"address\" autocomplete=\"email\" required></label>\n\
+         <button type=\"submit\">Send recovery code</button></form>\n\
+         <h2>Use a recovery code</h2><form method=\"post\" action=\"{path}\">{token}{reset}\n\
+         <label>Recovery code<input name=\"code\" autocomplete=\"one-time-code\" required></label>\n\
+         <label>New password<input type=\"password\" name=\"new\" autocomplete=\"new-password\" required></label>\n\
+         <label>Repeat new password<input type=\"password\" name=\"new2\" autocomplete=\"new-password\" required></label>\n\
+         <p>Resetting your password signs out your browsers and devices. A device without a key backup can lose access to older encrypted messages.</p>\n\
+         <button type=\"submit\">Reset password and sign out devices</button></form>",
+        path = esc(&state.path("recover")),
+        token = hidden("csrf", &csrf.token(state, "recover")),
+        request = hidden("action", "request"),
+        reset = hidden("action", "reset"),
+    );
+    Page::new("Recover your account", body)
+        .cookie(csrf.set)
+        .render(state)
+}
+
+/// GET /recover. Mail links point here with no secret in the URL.
+pub(crate) async fn recover_form(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if state.host.account_email().is_none() {
+        return missing(&state);
+    }
+    recovery_page(
+        &state,
+        &headers,
+        "Enter an email address you verified on your account.",
+    )
+}
+
+/// POST /recover
+pub(crate) async fn recover_submit(
+    State(state): State<AppState>,
+    peer: Peer,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(mail) = state.host.account_email() else {
+        return missing(&state);
+    };
+    let Ok(form) = Params::parse(&body) else {
+        return bad_form(&state);
+    };
+    if !check_form(&state, &headers, "recover", form.get("csrf")) {
+        return bad_form(&state);
+    }
+    match form.get("action") {
+        Some("request") => {
+            let Some(address) = form.get("address").and_then(normalize_address) else {
+                return refused(&state, "Enter a valid email address.");
+            };
+            if allow_mail(&state, &peer, &address)
+                && mail
+                    .enqueue_reset(&address, &EmailCode::new(&state, "recover"))
+                    .await
+                    .is_err()
+            {
+                tracing::warn!("the homeserver failed to enqueue an email recovery request");
+            }
+            recovery_page(
+                &state,
+                &headers,
+                "If this address can recover an account, check its inbox for a recovery code.",
+            )
+        }
+        Some("reset") => {
+            if state.limits.password_address.check(&peer.0).is_err() {
+                return pages::error(
+                    &state,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many attempts",
+                    "Wait a minute and try again.",
+                );
+            }
+            let Some(new) = form.get("new").filter(|p| !p.is_empty()) else {
+                return refused(&state, "Choose a new password.");
+            };
+            if Some(new) != form.get("new2") {
+                return refused(&state, "The new passwords are not the same.");
+            }
+            if let Some(reason) = state.config.registration_policy.password_error(new) {
+                return refused(&state, &reason);
+            }
+            let invalid = || {
+                refused(
+                    &state,
+                    "The recovery code is invalid or has expired. Request a new code.",
+                )
+            };
+            let Some(digest) = proof_digest(&form) else {
+                return invalid();
+            };
+            let user_id = match mail.claim_reset(&digest, state.now()).await {
+                Ok(Some(id)) => id,
+                Ok(None) => return invalid(),
+                Err(_) => return unavailable(&state),
+            };
+            // Failure to reach the browser store must not leave active browser sessions
+            // after a password reset. The host checks the claim again in its transaction.
+            if session::invalidate_all(&state, &user_id).await.is_err() {
+                return unavailable(&state);
+            }
+            match mail
+                .reset_password(&user_id, &digest, new, state.now())
+                .await
+            {
+                Ok(true) => {
+                    let body = format!(
+                        "<p>Your password has changed. <a href=\"{}\">Sign in</a> using your new password.</p>",
+                        esc(&state.path("login"))
+                    );
+                    Page::new("Password reset", body).render(&state)
+                }
+                Ok(false) => invalid(),
+                Err(HostError::Refused(reason)) => refused(
+                    &state,
+                    &format!("{reason} Request a new code to try again."),
+                ),
+                Err(_) => unavailable(&state),
+            }
+        }
+        _ => bad_form(&state),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_mailboxes_and_reject_header_characters() {
+        assert_eq!(
+            normalize_address(" Alice+app@EXAMPLE.org ").as_deref(),
+            Some("Alice+app@example.org")
+        );
+        for bad in [
+            "a..b@example.org",
+            ".a@example.org",
+            "a@bad-.org",
+            "a@x..org",
+            "a@b@c",
+            "a@b\r\nBcc: other@example.org",
+            "a @b.org",
+            "a@",
+        ] {
+            assert!(normalize_address(bad).is_none());
+        }
+    }
+}

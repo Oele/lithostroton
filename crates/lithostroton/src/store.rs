@@ -25,16 +25,20 @@
 //! | `client`          | a registered client's metadata               | until deleted       |
 //! | `client_digest`   | client ID by digest of its metadata          | until deleted       |
 //! | `browser_session` | a signed-in browser                          | browser session ttl |
-//! | `browser_epoch`   | per user: sessions older than this are ended | browser session ttl |
+//! | `browser_epoch`   | per-user browser revocation generation       | until deleted       |
 //! | `authorization`   | an authorization request awaiting the user  | 30 minutes          |
 //! | `code`            | an authorization code                        | code ttl            |
 //! | `code_used`       | a code that was exchanged (replay detection) | code ttl            |
 //! | `device_grant`    | a device authorization request               | device code ttl     |
 //! | `user_code`       | device grant by user code                    | device code ttl     |
+//! | `registration_captcha` | browser-bound proof for one sign-up    | ten minutes        |
+//! | `captcha_redeemed` | digest of a redeemed provider response       | ten minutes         |
+//! | `registration_email` | email verification digest for a sign-up form | email code ttl |
+//! | `upstream_oidc`    | browser-bound external sign-in or account link | up to ten minutes |
 //!
 //! `client` and `client_digest` must survive a restart (clients keep their client ID);
-//! the others may be lost on a restart at the cost of sign-ins in progress and browser
-//! sessions.
+//! keep revocation markers for as long as any sessions or grants survive a restart.
+//! Ephemeral records can be discarded together when signing all users out.
 //!
 //! [`MemoryStore`] keeps everything in memory.
 

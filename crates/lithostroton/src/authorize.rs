@@ -43,6 +43,8 @@ pub(crate) enum ResponseMode {
 /// An authorization request waiting for the user to sign in and consent.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct AuthRequest {
+    #[serde(default)]
+    pub require_login: bool,
     pub client_id: String,
     /// As the client sent it (with the port it chose, for a loopback URI).
     pub redirect_uri: String,
@@ -63,6 +65,10 @@ pub(crate) struct CodeGrant {
     pub scope: String,
     pub device_id: String,
     pub user_id: String,
+    #[serde(default)]
+    pub generation: Option<String>,
+    #[serde(default)]
+    pub credential_version: Option<String>,
 }
 
 /// What became of an exchanged code: the session it made, ended if the code comes again.
@@ -237,10 +243,11 @@ pub(crate) async fn authorize(
     let Some(scope_str) = params.get("scope") else {
         return fail("invalid_scope", "scope is required");
     };
-    let scope = match scope::parse_login_scope(scope_str) {
-        Ok(s) => s,
-        Err(e) => return fail("invalid_scope", &e.to_string()),
-    };
+    let scope =
+        match scope::parse_login_scope(scope_str, state.host.admin_authorization().is_some()) {
+            Ok(s) => s,
+            Err(e) => return fail("invalid_scope", &e.to_string()),
+        };
 
     let prompts: Vec<&str> = params
         .get("prompt")
@@ -255,6 +262,7 @@ pub(crate) async fn authorize(
     }
 
     let request = AuthRequest {
+        require_login: prompts.contains(&"login"),
         client_id: client.client_id.clone(),
         redirect_uri: redirect_uri.to_owned(),
         response_mode: mode,
@@ -315,6 +323,18 @@ pub(crate) struct ConsentQuery {
     req: Option<String>,
 }
 
+/// Whether this live request requires a fresh authentication at the identity provider.
+pub(crate) async fn requires_login(
+    state: &AppState,
+    id: &str,
+) -> Result<Option<bool>, crate::StoreError> {
+    Ok(state
+        .store
+        .get::<AuthRequest>(KIND_REQUEST, id)
+        .await?
+        .map(|r| r.value.require_login))
+}
+
 /// The consent page of an authorization request (`GET /consent?req=`).
 pub(crate) async fn consent_form(
     State(state): State<AppState>,
@@ -335,6 +355,9 @@ pub(crate) async fn consent_form(
         Ok(None) => return see_other(&next.login_path(&state)),
         Err(_) => return unavailable(&state),
     };
+    if request.require_login && current.session.authenticated_for.as_deref() != Some(&id) {
+        return see_other(&next.login_path(&state));
+    }
     let client = match client::find(&state, &request.client_id).await {
         Ok(Some(c)) => c,
         Ok(None) => return expired_page(&state),
@@ -347,17 +370,37 @@ pub(crate) async fn consent_form(
         Err(e) => return host_failed(&state, e),
     };
     let csrf = Csrf::of(&state, &headers);
+    let admin = request
+        .scope
+        .iter()
+        .any(|token| token == crate::ADMIN_SCOPE);
+    if admin {
+        match crate::admin::allowed(&state, &current.user.user_id, &client.client_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return error_to_client(
+                    &state,
+                    &request.redirect_uri,
+                    request.response_mode,
+                    request.state.as_deref(),
+                    "access_denied",
+                    "Administrator access is not available for this account and application.",
+                );
+            }
+            Err(_) => return unavailable(&state),
+        }
+    }
     let body = format!(
         "{whoami}<p>An application asks to use your Matrix account.</p>\n{card}\
          <h2>If you allow it, the application can</h2>\n\
          <ul><li>read and send your messages, and everything else your account can do on \
          {server}, for as long as you stay signed in to it,</li>\n\
          <li>as a new session with the device ID <strong class=\"uri\">{device}</strong>.</li></ul>\n\
-         {replace}\
+         {replace}{admin_warning}\
          <p>Only allow it if you just started signing in to this application yourself.</p>\n\
          <div class=\"actions\">\n\
-         <form method=\"post\" action=\"{action}\">{csrf}{req}{allow}\
-         <button type=\"submit\">Allow</button></form>\n\
+         <form method=\"post\" action=\"{action}\">{csrf}{req}{allow}{confirmation}\
+         <button type=\"submit\">{button}</button></form>\n\
          <form method=\"post\" action=\"{action}\">{csrf}{req}{deny}\
          <button type=\"submit\" class=\"secondary\">Deny</button></form>\n</div>\n",
         whoami = pages::signed_in_as(
@@ -376,6 +419,17 @@ pub(crate) async fn consent_form(
             ""
         },
         action = esc(&state.path("consent")),
+        admin_warning = if admin { crate::admin::WARNING } else { "" },
+        confirmation = if admin {
+            crate::admin::confirmation(&state, &csrf, &id, &current.user.user_id)
+        } else {
+            String::new()
+        },
+        button = if admin {
+            "Allow administrator access"
+        } else {
+            "Allow"
+        },
         csrf = hidden("csrf", &csrf.token(&state, "consent")),
         req = hidden("req", &id),
         allow = hidden("action", "allow"),
@@ -415,12 +469,25 @@ pub(crate) async fn consent_submit(
         Ok(None) => return see_other(&Next::Authorize(id.to_owned()).login_path(&state)),
         Err(_) => return unavailable(&state),
     };
-    // taken: one answer per request
-    let request = match state.store.take::<AuthRequest>(KIND_REQUEST, id).await {
+    let entry = match state.store.get::<AuthRequest>(KIND_REQUEST, id).await {
         Ok(Some(r)) => r,
         Ok(None) => return expired_page(&state),
         Err(_) => return unavailable(&state),
     };
+    let request = entry.value;
+    if request.require_login && current.session.authenticated_for.as_deref() != Some(id) {
+        return see_other(&Next::Authorize(id.to_owned()).login_path(&state));
+    }
+    // Consume this request once the browser has satisfied its sign-in requirement.
+    match state
+        .store
+        .replace(KIND_REQUEST, id, &entry.raw, &"", Some(state.now()))
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return expired_page(&state),
+        Err(_) => return unavailable(&state),
+    }
     let client = match client::find(&state, &request.client_id).await {
         Ok(Some(c)) => c,
         Ok(None) => return expired_page(&state),
@@ -440,7 +507,36 @@ pub(crate) async fn consent_submit(
             );
         }
     }
-    match issue_code(&state, &client, &request, &current.user.user_id).await {
+    if request
+        .scope
+        .iter()
+        .any(|token| token == crate::ADMIN_SCOPE)
+    {
+        let permitted =
+            match crate::admin::allowed(&state, &current.user.user_id, &client.client_id).await {
+                Ok(p) => p,
+                Err(_) => return unavailable(&state),
+            };
+        if !permitted
+            || !crate::admin::confirmed(
+                &state,
+                &headers,
+                id,
+                &current.user.user_id,
+                form.get("admin_confirmation"),
+            )
+        {
+            return error_to_client(
+                &state,
+                &request.redirect_uri,
+                request.response_mode,
+                request.state.as_deref(),
+                "access_denied",
+                "Administrator access was not approved.",
+            );
+        }
+    }
+    match issue_code(&state, &client, &request, &current.session).await {
         Ok(code) => {
             tracing::info!(
                 client_id = %client.client_id,
@@ -464,7 +560,7 @@ async fn issue_code(
     state: &AppState,
     client: &Client,
     request: &AuthRequest,
-    user_id: &str,
+    session: &session::BrowserSession,
 ) -> Result<String, OAuthError> {
     let grant = CodeGrant {
         client_id: client.client_id.clone(),
@@ -476,7 +572,9 @@ async fn issue_code(
         }
         .to_scope_string(),
         device_id: request.device_id.clone(),
-        user_id: user_id.to_owned(),
+        user_id: session.user_id.clone(),
+        generation: session.generation.clone(),
+        credential_version: session.credential_version.clone(),
     };
     let expires = state.now() + state.config.lifetimes.authorization_code;
     loop {

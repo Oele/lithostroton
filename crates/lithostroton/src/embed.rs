@@ -25,7 +25,7 @@ use tower::ServiceExt;
 use crate::{
     account, authorize, client,
     config::{Config, ConfigError},
-    crypto, device,
+    crypto, device, email,
     host::Host,
     http_util::{Peer, cors, security_headers, see_other},
     login, metadata, pages,
@@ -83,6 +83,12 @@ impl Embedded {
         store: Arc<dyn Store>,
     ) -> Result<Embedded, StartError> {
         let issuer = config.validate()?;
+        if config.registration {
+            config.registration_policy.validate_host(
+                host.supports_registration_evidence(),
+                host.account_email().is_some(),
+            )?;
+        }
         let key = config.secret_key.unwrap_or_else(crypto::random_bytes::<32>);
         let state: AppState = Arc::new(Inner::new(config, issuer, host, store, key));
         let routes = routes(state.clone());
@@ -253,10 +259,26 @@ fn routes(state: AppState) -> Router {
         .route("/oauth2/authorize", get(authorize::authorize))
         .route("/login", get(login::login_form).post(login::login_submit))
         .route("/logout", post(login::logout))
+        .route("/oidc/{provider}/start", post(crate::oidc::start))
+        .route("/oidc/{provider}/callback", get(crate::oidc::callback))
+        .route(
+            "/account/identities",
+            get(crate::oidc::identities).post(crate::oidc::unlink),
+        )
+        .route("/register/captcha", post(crate::captcha::submit))
+        .route(
+            "/recover",
+            get(email::recover_form).post(email::recover_submit),
+        )
+        .route(
+            "/account/email",
+            get(email::address_form).post(email::address_submit),
+        )
         .route(
             "/register",
             get(login::register_form).post(login::register_submit),
         )
+        .route("/register/email", post(crate::registration_email::send))
         .route(
             "/consent",
             get(authorize::consent_form).post(authorize::consent_submit),
@@ -278,6 +300,10 @@ fn routes(state: AppState) -> Router {
         .route(
             "/account/password",
             get(account::password_form).post(account::password_submit),
+        )
+        .route(
+            "/account/deactivate",
+            get(account::deactivate_form).post(account::deactivate_submit),
         )
         .route(
             "/account/cross-signing",

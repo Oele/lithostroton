@@ -41,12 +41,23 @@ async fn metadata_advertises_the_account_url() {
             "org.matrix.device_view",
             "org.matrix.device_delete",
             "org.matrix.cross_signing_reset",
+            "org.matrix.account_deactivate",
         ])
     );
     let lab = Lab::with(|c| c.account_management = false).await;
     let m = lab.metadata().await;
     assert!(m.get("account_management_uri").is_none());
     assert_eq!(lab.get("account/").await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        lab.get("account/deactivate").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        lab.get("account/?action=org.matrix.account_deactivate")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
 }
 
 #[tokio::test]
@@ -217,6 +228,76 @@ async fn actions_lead_to_their_pages() {
 }
 
 #[tokio::test]
+async fn deactivate_ends_browser_and_device_sessions_and_passes_erasure_choice() {
+    for erase in [false, true] {
+        let lab = Lab::new().await;
+        lab.host
+            .set_display_name(&lab.alice, Some("Alice"))
+            .await
+            .unwrap();
+        let client_id = lab.register_web().await;
+        let tokens = lab.sign_in(&client_id, "PHONE").await;
+        let mut other = signed_in_browser(&lab).await;
+        let mut browser = lab.browser();
+        let r = browser
+            .get("account/?action=org.matrix.account_deactivate")
+            .await;
+        assert!(r.location().ends_with("/account/deactivate"));
+        let r = browser.get(&r.location()).await;
+        assert!(r.location().ends_with("/login?next=account:deactivate"));
+        let r = browser.login(&r.location(), "alice", PASSWORD).await;
+        assert!(r.location().ends_with("/account/deactivate"));
+        let page = browser.get(&r.location()).await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(page.body.contains(&lab.alice));
+        assert!(page.body.contains("name=\"erase\" value=\"1\""));
+        assert!(!page.body.contains("name=\"erase\" value=\"1\" checked"));
+        let csrf = form_csrf(&page, "account/deactivate");
+        let r = browser
+            .post("account/deactivate", &[("password", PASSWORD)])
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        let r = browser
+            .post(
+                "account/deactivate",
+                &[("csrf", &csrf), ("password", "wrong")],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_eq!(lab.host.device_ids(&lab.alice), ["PHONE"]);
+        let mut form = vec![("csrf", csrf.as_str()), ("password", PASSWORD)];
+        if erase {
+            form.push(("erase", "1"));
+        }
+        let r = browser.post("account/deactivate", &form).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert!(r.body.contains("Account deactivated"));
+        assert!(lab.host.user(&lab.alice).await.unwrap().is_none());
+        assert_eq!(
+            lab.host.localpart_available("alice").await.unwrap(),
+            lithostroton::Availability::Taken
+        );
+        assert!(lab.host.device_ids(&lab.alice).is_empty());
+        assert!(
+            lab.host
+                .whoami(tokens["access_token"].as_str().unwrap())
+                .is_none()
+        );
+        assert!(
+            lab.host
+                .refresh_session(tokens["refresh_token"].as_str().unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(lab.host.display_name(&lab.alice).is_none(), erase);
+        for b in [&mut browser, &mut other] {
+            assert!(b.get("account/").await.location().contains("/login?"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn display_name() {
     let lab = Lab::new().await;
     let mut b = signed_in_browser(&lab).await;
@@ -361,8 +442,13 @@ async fn password_confirmation_is_rate_limited() {
 async fn a_password_change_signs_other_browsers_out() {
     let lab = Lab::new().await;
     let mut other = signed_in_browser(&lab).await;
+    let client = lab.register_web().await;
+    let pkce = Pkce::new();
+    let pending = other
+        .authorize_and_allow(&AuthParams::new(&client, "PENDING", &pkce))
+        .await;
     other.ip = "198.51.100.7".into();
-    lab.clock.advance(std::time::Duration::from_secs(5));
+    // The test clock stays still, including during revocation.
     let mut b = signed_in_browser(&lab).await;
     let page = b.get("account/password").await;
     let csrf = form_csrf(&page, "account/password");
@@ -380,6 +466,8 @@ async fn a_password_change_signs_other_browsers_out() {
         "the other browser is signed out"
     );
     assert!(r.location().contains("/login?"));
+    let exchange = exchange(&lab, &pending, &client, WEB_REDIRECT, &pkce.verifier).await;
+    assert_oauth_error(&exchange, StatusCode::BAD_REQUEST, "invalid_grant");
     // and signing in again there works, with the new password
     let r = other
         .login("login?next=account", "alice", "new password 1")

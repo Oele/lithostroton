@@ -9,7 +9,7 @@
 //! this program, as a browser would.
 //!
 //! Without arguments it starts lithostroton in this process, with an in-memory homeserver, on
-//! https://127.0.0.1:38401 with a certificate made for the run. With `--homeserver URL --user NAME --password PASSWORD` it runs against a
+//! https://127.0.0.1:39401 with a certificate made for the run. With `--homeserver URL --user NAME --password PASSWORD` it runs against a
 //! homeserver that embeds lithostroton.
 //!
 //! ```sh
@@ -47,7 +47,7 @@ use oauth2::{
 use serde_json::{Value, json};
 use url::Url;
 
-const LAB_ADDR: &str = "127.0.0.1:38401";
+const LAB_ADDR: &str = "127.0.0.1:39401";
 
 /// The lab's certificate (DER), which the clients of this run trust.
 static LAB_CERT: OnceLock<Vec<u8>> = OnceLock::new();

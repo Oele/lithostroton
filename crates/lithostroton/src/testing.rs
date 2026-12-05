@@ -2,10 +2,18 @@
 //! follows the [`Host`] contract, a [`ManualClock`], and [`check_host`], a suite of checks
 //! that a host implementation can run against itself.
 
+mod admin;
+mod email;
+mod identities;
+mod registration;
+
 use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -15,8 +23,8 @@ use crate::{
     clock::Clock,
     crypto,
     host::{
-        Availability, Device, Host, HostError, NewSession, NewUser, Session, TokenKind,
-        TokenStatus, Tokens, User,
+        AccountDeactivation, Availability, Device, Host, HostError, NewSession, NewUser, Session,
+        TokenKind, TokenStatus, Tokens, User,
     },
 };
 
@@ -49,6 +57,7 @@ impl Default for ManualClock {
 }
 
 struct UserRec {
+    credential_version: String,
     password: String,
     display_name: Option<String>,
     deactivated: bool,
@@ -86,9 +95,20 @@ struct HostState {
     access: HashMap<String, AccessRec>,
     refresh: HashMap<String, RefreshRec>,
     cross_signing_resets: HashSet<String>,
+    email: email::EmailState,
+    external_identities: HashMap<(String, String), String>,
+    invitations: HashMap<String, registration::Invitation>,
+    accepted_terms: HashMap<String, (String, SystemTime)>,
+    admin_grants: Option<HashSet<(String, String)>>,
 }
 
 impl HostState {
+    fn revoke_devices(&mut self, user_id: &str) {
+        self.devices.retain(|(u, _), _| u != user_id);
+        self.access.retain(|_, a| a.user_id != user_id);
+        self.refresh.retain(|_, r| r.user_id != user_id);
+    }
+
     fn session(&self, user_id: &str, device_id: &str) -> Session {
         let d = self
             .devices
@@ -133,6 +153,8 @@ pub struct MemoryHost {
     server_name: String,
     clock: Clock,
     access_ttl: Duration,
+    email_enabled: AtomicBool,
+    external_identities_enabled: AtomicBool,
     state: Mutex<HostState>,
 }
 
@@ -142,6 +164,8 @@ impl MemoryHost {
             server_name: server_name.into(),
             clock,
             access_ttl: Duration::from_secs(300),
+            email_enabled: AtomicBool::new(false),
+            external_identities_enabled: AtomicBool::new(false),
             state: Mutex::new(HostState::default()),
         }
     }
@@ -162,9 +186,12 @@ impl MemoryHost {
     /// Adds a user, returns the user ID.
     pub fn add_user(&self, localpart: &str, password: &str) -> String {
         let id = self.user_id(localpart);
-        self.lock().users.insert(
+        let mut s = self.lock();
+        s.email.invalidate_codes(&id);
+        s.users.insert(
             id.clone(),
             UserRec {
+                credential_version: crypto::random_id(),
                 password: password.to_owned(),
                 display_name: None,
                 deactivated: false,
@@ -175,19 +202,28 @@ impl MemoryHost {
 
     /// Deactivates a user and ends their sessions.
     pub fn deactivate(&self, user_id: &str) {
+        self.deactivate_user(user_id, false);
+    }
+
+    fn deactivate_user(&self, user_id: &str, erase: bool) {
         let mut s = self.lock();
         if let Some(u) = s.users.get_mut(user_id) {
             u.deactivated = true;
+            u.password.clear();
+            u.credential_version = crypto::random_id();
+            if erase {
+                u.display_name = None;
+            }
         }
-        let devices: Vec<String> = s
-            .devices
-            .keys()
-            .filter(|(u, _)| u == user_id)
-            .map(|(_, d)| d.clone())
-            .collect();
-        for d in devices {
-            s.devices.remove(&(user_id.to_owned(), d.clone()));
-            s.drop_tokens(user_id, &d);
+        s.revoke_devices(user_id);
+        if let Some(grants) = &mut s.admin_grants {
+            grants.retain(|(user, _)| user != user_id);
+        }
+        s.cross_signing_resets.remove(user_id);
+        s.email.deactivate(user_id);
+        s.external_identities.retain(|_, owner| owner != user_id);
+        if erase {
+            s.accepted_terms.remove(user_id);
         }
     }
 
@@ -234,6 +270,56 @@ impl MemoryHost {
         self.lock().cross_signing_resets.contains(user_id)
     }
 
+    fn password_and_version(&self, username: &str, password: &str) -> Option<(User, String)> {
+        let id = self.user_id(username);
+        let s = self.lock();
+        let u = s.users.get(&id)?;
+        if u.deactivated || !crypto::ct_eq(u.password.as_bytes(), password.as_bytes()) {
+            return None;
+        }
+        Some((
+            User {
+                user_id: id,
+                display_name: u.display_name.clone(),
+            },
+            u.credential_version.clone(),
+        ))
+    }
+
+    fn open_session(&self, new: NewSession, version: Option<&str>) -> Result<Tokens, HostError> {
+        let mut s = self.lock();
+        if crate::admin::requested(&new.scope) && !s.allows_admin(&new.user_id, &new.client_id) {
+            return Err(HostError::Refused(
+                "administrator access was refused".into(),
+            ));
+        }
+        if !s
+            .users
+            .get(&new.user_id)
+            .is_some_and(|u| !u.deactivated && version.is_none_or(|v| v == u.credential_version))
+        {
+            return Err(HostError::Refused(
+                "the account or its credentials have changed".into(),
+            ));
+        }
+        s.drop_tokens(&new.user_id, &new.device_id);
+        let key = (new.user_id.clone(), new.device_id.clone());
+        let display_name = s
+            .devices
+            .get(&key)
+            .and_then(|d| d.display_name.clone())
+            .or(new.client_name.clone());
+        s.devices.insert(
+            key,
+            DeviceRec {
+                display_name,
+                client_id: Some(new.client_id),
+                scope: Some(new.scope),
+            },
+        );
+        Ok(self.issue(&mut s, &new.user_id, &new.device_id, None))
+    }
+
     fn issue(
         &self,
         s: &mut HostState,
@@ -271,22 +357,45 @@ impl MemoryHost {
 }
 
 #[async_trait]
+impl AccountDeactivation for MemoryHost {
+    async fn deactivate_account(&self, user_id: &str, erase: bool) -> Result<(), HostError> {
+        self.deactivate_user(user_id, erase);
+        Ok(())
+    }
+}
+
+#[async_trait]
 impl Host for MemoryHost {
+    fn supports_registration_evidence(&self) -> bool {
+        true
+    }
+
+    fn external_identities(&self) -> Option<&dyn crate::ExternalIdentities> {
+        self.external_identities_enabled
+            .load(Ordering::Relaxed)
+            .then_some(self)
+    }
+
+    fn admin_authorization(&self) -> Option<&dyn crate::AdminAuthorization> {
+        self.lock().admin_grants.is_some().then_some(self)
+    }
+
+    fn account_email(&self) -> Option<&dyn crate::AccountEmail> {
+        self.email_enabled.load(Ordering::Relaxed).then_some(self)
+    }
+
+    fn account_deactivation(&self) -> Option<&dyn AccountDeactivation> {
+        Some(self)
+    }
+
     async fn check_password(
         &self,
         username: &str,
         password: &str,
     ) -> Result<Option<User>, HostError> {
-        let id = self.user_id(username);
-        let s = self.lock();
-        Ok(s.users.get(&id).and_then(|u| {
-            (!u.deactivated && crypto::ct_eq(u.password.as_bytes(), password.as_bytes())).then(
-                || User {
-                    user_id: id.clone(),
-                    display_name: u.display_name.clone(),
-                },
-            )
-        }))
+        Ok(self
+            .password_and_version(username, password)
+            .map(|(user, _)| user))
     }
 
     async fn user(&self, user_id: &str) -> Result<Option<User>, HostError> {
@@ -302,26 +411,7 @@ impl Host for MemoryHost {
     }
 
     async fn create_session(&self, new: NewSession) -> Result<Tokens, HostError> {
-        let mut s = self.lock();
-        if !s.users.get(&new.user_id).is_some_and(|u| !u.deactivated) {
-            return Err(HostError::Refused("the account is deactivated".into()));
-        }
-        s.drop_tokens(&new.user_id, &new.device_id);
-        let key = (new.user_id.clone(), new.device_id.clone());
-        let display_name = s
-            .devices
-            .get(&key)
-            .and_then(|d| d.display_name.clone())
-            .or(new.client_name.clone());
-        s.devices.insert(
-            key,
-            DeviceRec {
-                display_name,
-                client_id: Some(new.client_id),
-                scope: Some(new.scope),
-            },
-        );
-        Ok(self.issue(&mut s, &new.user_id, &new.device_id, None))
+        self.open_session(new, None)
     }
 
     async fn token_status(&self, token: &str) -> Result<TokenStatus, HostError> {
@@ -348,22 +438,7 @@ impl Host for MemoryHost {
     }
 
     async fn refresh_session(&self, refresh_token: &str) -> Result<Option<Tokens>, HostError> {
-        let mut s = self.lock();
-        let Some(r) = s.refresh.get(refresh_token).filter(|r| !r.replaced) else {
-            return Ok(None);
-        };
-        let (user, device, unused_next) = (r.user_id.clone(), r.device_id.clone(), r.next.clone());
-        // a retry: what the lost answer handed out stops working
-        if let Some(next) = unused_next {
-            s.drop_refresh(&next);
-        }
-        // this token is in use: the one before it is replaced for good
-        s.used(refresh_token);
-        let tokens = self.issue(&mut s, &user, &device, Some(refresh_token.to_owned()));
-        if let Some(r) = s.refresh.get_mut(refresh_token) {
-            r.next = Some(tokens.refresh_token.clone());
-        }
-        Ok(Some(tokens))
+        Ok(self.rotate(refresh_token, None))
     }
 
     async fn end_session(&self, user_id: &str, device_id: &str) -> Result<(), HostError> {
@@ -397,7 +472,12 @@ impl Host for MemoryHost {
         user_id: &str,
         display_name: Option<&str>,
     ) -> Result<(), HostError> {
-        match self.lock().users.get_mut(user_id) {
+        match self
+            .lock()
+            .users
+            .get_mut(user_id)
+            .filter(|u| !u.deactivated)
+        {
             Some(u) => {
                 u.display_name = display_name.map(str::to_owned);
                 Ok(())
@@ -407,7 +487,11 @@ impl Host for MemoryHost {
     }
 
     async fn allow_cross_signing_reset(&self, user_id: &str) -> Result<(), HostError> {
-        self.lock().cross_signing_resets.insert(user_id.to_owned());
+        let mut s = self.lock();
+        if !s.users.get(user_id).is_some_and(|u| !u.deactivated) {
+            return Err(HostError::Refused("no such user".into()));
+        }
+        s.cross_signing_resets.insert(user_id.to_owned());
         Ok(())
     }
 
@@ -431,28 +515,15 @@ impl Host for MemoryHost {
     }
 
     async fn create_user(&self, new: NewUser) -> Result<User, HostError> {
-        if new.password.len() < 8 {
-            return Err(HostError::Refused(
-                "Use a password of at least 8 characters.".into(),
-            ));
-        }
-        let id = self.user_id(&new.localpart);
-        let mut s = self.lock();
-        if s.users.contains_key(&id) {
-            return Err(HostError::Taken);
-        }
-        s.users.insert(
-            id.clone(),
-            UserRec {
-                password: new.password,
-                display_name: None,
-                deactivated: false,
-            },
-        );
-        Ok(User {
-            user_id: id,
-            display_name: None,
-        })
+        self.register(new, crate::RegistrationEvidence::default())
+    }
+
+    async fn register_user(
+        &self,
+        new: NewUser,
+        evidence: crate::RegistrationEvidence<'_>,
+    ) -> Result<User, HostError> {
+        self.register(new, evidence)
     }
 
     async fn set_password(&self, user_id: &str, new_password: &str) -> Result<(), HostError> {
@@ -461,9 +532,12 @@ impl Host for MemoryHost {
                 "Use a password of at least 8 characters.".into(),
             ));
         }
-        match self.lock().users.get_mut(user_id) {
+        let mut s = self.lock();
+        match s.users.get_mut(user_id).filter(|u| !u.deactivated) {
             Some(u) => {
                 u.password = new_password.to_owned();
+                u.credential_version = crypto::random_id();
+                s.email.invalidate_codes(user_id);
                 Ok(())
             }
             None => Err(HostError::Refused("no such user".into())),

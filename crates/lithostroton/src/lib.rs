@@ -60,12 +60,16 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod account;
+mod admin;
 mod authorize;
+mod captcha;
+pub use captcha::{CaptchaConfig, CaptchaProvider, CaptchaVerdict, CaptchaVerification};
 mod client;
 mod clock;
 mod config;
 mod crypto;
 mod device;
+mod email;
 mod embed;
 mod error;
 mod form;
@@ -73,8 +77,14 @@ mod host;
 mod http_util;
 mod login;
 mod metadata;
+mod oidc;
+mod oidc_provider;
+pub use oidc::ExternalIdentities;
+pub use oidc_provider::{OidcProvider, VerifiedIdentity};
 mod pages;
 mod ratelimit;
+mod registration;
+mod registration_email;
 mod rendezvous;
 mod revoke;
 mod scope;
@@ -86,13 +96,16 @@ mod token;
 #[cfg(feature = "testing")]
 pub mod testing;
 
+pub use admin::{ADMIN_SCOPE, AdminAuthorization};
 pub use clock::Clock;
 pub use config::{
     Config, ConfigError, Lifetimes, RateLimit, RateLimits, RendezvousConfig, RendezvousCreate,
 };
+pub use email::{AccountEmail, EmailCode, EmailVerification};
 pub use embed::{Embedded, StartError};
 pub use host::{
-    Availability, Device, Host, HostError, NewSession, NewUser, Session, TokenKind, TokenStatus,
-    Tokens, User,
+    AccountDeactivation, Availability, Device, Host, HostError, NewSession, NewUser, Session,
+    TokenKind, TokenStatus, Tokens, User,
 };
+pub use registration::{RegistrationEvidence, RegistrationPolicy, RegistrationTerms};
 pub use store::{MemoryStore, Store, StoreError};

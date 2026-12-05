@@ -84,6 +84,13 @@ impl Lab {
     }
 
     pub async fn with(tweak: impl FnOnce(&mut Config)) -> Lab {
+        Self::with_host(tweak, |_| {}).await
+    }
+
+    pub async fn with_host(
+        tweak: impl FnOnce(&mut Config),
+        setup: impl FnOnce(&MemoryHost),
+    ) -> Lab {
         let clock = ManualClock::new();
         let host = Arc::new(MemoryHost::new("example.org", clock.clock()));
         let alice = host.add_user("alice", PASSWORD);
@@ -91,6 +98,7 @@ impl Lab {
         let mut config = Config::new(ISSUER.parse().unwrap(), "example.org");
         config.clock = clock.clock();
         tweak(&mut config);
+        setup(&host);
         let embedded = Embedded::start(config, host.clone(), store.clone())
             .await
             .unwrap();
@@ -344,11 +352,14 @@ pub struct Browser<'a> {
 
 /// The `Origin` of a same-origin form post (Fetch, "append a request `Origin` header"): `null`
 /// under `no-referrer`, the page's origin under every other policy (https to https).
-pub fn form_post_origin(referrer_policy: &str) -> &'static str {
+fn form_post_origin(referrer_policy: &str, issuer: &str) -> String {
     if referrer_policy == "no-referrer" {
-        "null"
+        "null".to_owned()
     } else {
-        ORIGIN
+        url::Url::parse(issuer)
+            .unwrap()
+            .origin()
+            .ascii_serialization()
     }
 }
 
@@ -407,11 +418,11 @@ impl Browser<'_> {
 
     /// A form post from the last page loaded.
     pub async fn post(&mut self, p: &str, fields: &[(&str, &str)]) -> Resp {
-        let origin = form_post_origin(&self.referrer_policy);
+        let origin = form_post_origin(&self.referrer_policy, self.lab.embedded.issuer());
         self.post_with(
             p,
             fields,
-            &[("origin", origin), ("sec-fetch-site", "same-origin")],
+            &[("origin", &origin), ("sec-fetch-site", "same-origin")],
         )
         .await
     }

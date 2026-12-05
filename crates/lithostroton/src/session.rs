@@ -13,14 +13,39 @@ use crate::{
 };
 
 const KIND: &str = "browser_session";
-/// Per user: browser sessions that signed in before this time (Unix seconds) are ended.
+/// Per-user revocation marker, shared by every server using the store.
 const KIND_EPOCH: &str = "browser_epoch";
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Epoch {
+    /// Representation written by older versions.
+    Before(u64),
+    Generation(String),
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BrowserSession {
     pub user_id: String,
-    /// When the user last gave their password (Unix seconds).
+    /// The authorization request for which the user explicitly reauthenticated.
+    #[serde(default)]
+    pub authenticated_for: Option<String>,
+    /// When this browser completed sign-in (Unix seconds).
     pub authenticated_at: u64,
+    #[serde(default)]
+    pub(crate) generation: Option<String>,
+    #[serde(default)]
+    pub(crate) credential_version: Option<String>,
+}
+
+impl BrowserSession {
+    fn valid_in(&self, epoch: Option<&Epoch>) -> bool {
+        match epoch {
+            None => self.generation.is_none(),
+            Some(Epoch::Before(t)) => self.generation.is_none() && self.authenticated_at >= *t,
+            Some(Epoch::Generation(id)) => self.generation.as_ref() == Some(id),
+        }
+    }
 }
 
 /// The signed-in browser: its session and the user, who still may sign in.
@@ -42,13 +67,19 @@ pub(crate) async fn current(
     let Some(read) = state.store.get::<BrowserSession>(KIND, &key).await? else {
         return Ok(None);
     };
-    let ended_before = state
-        .store
-        .get::<u64>(KIND_EPOCH, &read.value.user_id)
-        .await?
-        .map(|r| r.value)
-        .unwrap_or(0);
-    if read.value.authenticated_at < ended_before {
+    let epoch = read_epoch(state, &read.value.user_id).await?;
+    if !read.value.valid_in(epoch.as_ref()) {
+        state.store.delete(KIND, &key).await?;
+        return Ok(None);
+    }
+    let version_ok = match state.host.account_email() {
+        Some(mail) => {
+            let version = mail.credential_version(&read.value.user_id).await?;
+            version.is_some() && version == read.value.credential_version
+        }
+        None => read.value.credential_version.is_none(),
+    };
+    if !version_ok {
         state.store.delete(KIND, &key).await?;
         return Ok(None);
     }
@@ -64,13 +95,56 @@ pub(crate) async fn current(
     }
 }
 
-/// Starts a session for a user who just gave their password, and returns its cookie. A new
+// A malformed revocation marker is a storage error. Only a genuinely absent marker
+// may authorize a session created before the first revocation.
+async fn read_epoch(state: &AppState, user_id: &str) -> Result<Option<Epoch>, OAuthError> {
+    state
+        .store
+        .0
+        .get(KIND_EPOCH, user_id)
+        .await?
+        .map(|raw| serde_json::from_slice(&raw).map_err(|_| OAuthError::server_error()))
+        .transpose()
+}
+
+/// The generation copied from a browser to each grant it approves.
+pub(crate) async fn generation(
+    state: &AppState,
+    user_id: &str,
+) -> Result<Option<String>, OAuthError> {
+    Ok(match read_epoch(state, user_id).await? {
+        Some(Epoch::Generation(id)) => Some(id),
+        _ => None,
+    })
+}
+
+/// Starts a session for an authenticated user and returns its cookie. A new
 /// ID each time: a session ID set before sign-in is never promoted (no session fixation).
-pub(crate) async fn start(state: &AppState, user_id: &str) -> Result<HeaderValue, OAuthError> {
+pub(crate) async fn start(
+    state: &AppState,
+    user_id: &str,
+    authenticated_for: Option<&str>,
+) -> Result<HeaderValue, OAuthError> {
+    let version = match state.host.account_email() {
+        Some(mail) => mail.credential_version(user_id).await?,
+        None => None,
+    };
+    start_versioned(state, user_id, version, authenticated_for).await
+}
+
+pub(crate) async fn start_versioned(
+    state: &AppState,
+    user_id: &str,
+    credential_version: Option<String>,
+    authenticated_for: Option<&str>,
+) -> Result<HeaderValue, OAuthError> {
     let ttl = state.config.lifetimes.browser_session;
     let session = BrowserSession {
         user_id: user_id.to_owned(),
+        authenticated_for: authenticated_for.map(str::to_owned),
         authenticated_at: state.unix(),
+        generation: generation(state, user_id).await?,
+        credential_version,
     };
     loop {
         let id = crypto::random_secret();
@@ -89,37 +163,42 @@ pub(crate) async fn start(state: &AppState, user_id: &str) -> Result<HeaderValue
     }
 }
 
-/// Ends every browser session of the user (after a password change) and starts a new one
-/// for this browser; returns its cookie.
+/// Revokes all previous browser sessions, including those created in this clock tick.
+/// Keep the generation across restarts and changes to the configured session lifetime.
+pub(crate) async fn invalidate_all(state: &AppState, user_id: &str) -> Result<(), OAuthError> {
+    let epoch = Epoch::Generation(crypto::random_secret());
+    loop {
+        let written = match state.store.0.get(KIND_EPOCH, user_id).await? {
+            Some(old) => {
+                state
+                    .store
+                    .replace(KIND_EPOCH, user_id, &old, &epoch, None)
+                    .await?
+            }
+            None => {
+                state
+                    .store
+                    .insert(KIND_EPOCH, user_id, &epoch, None)
+                    .await?
+            }
+        };
+        if written {
+            return Ok(());
+        }
+    }
+}
+
+/// Revokes earlier sessions and issues a new cookie for the current browser.
 pub(crate) async fn restart_all(
     state: &AppState,
     headers: &HeaderMap,
     user_id: &str,
 ) -> Result<HeaderValue, OAuthError> {
-    let now = state.unix();
-    let until = Some(state.now() + state.config.lifetimes.browser_session);
-    loop {
-        match state.store.get::<u64>(KIND_EPOCH, user_id).await? {
-            Some(old) => {
-                if state
-                    .store
-                    .replace(KIND_EPOCH, user_id, &old.raw, &now, until)
-                    .await?
-                {
-                    break;
-                }
-            }
-            None => {
-                if state.store.insert(KIND_EPOCH, user_id, &now, until).await? {
-                    break;
-                }
-            }
-        }
-    }
+    invalidate_all(state, user_id).await?;
     if let Some(id) = cookie(headers, SESSION_COOKIE) {
         state.store.delete(KIND, &crypto::secret_key(&id)).await?;
     }
-    start(state, user_id).await
+    start(state, user_id, None).await
 }
 
 /// Ends the browser's session, if any, and returns the cookie that removes it.
@@ -128,4 +207,20 @@ pub(crate) async fn end(state: &AppState, headers: &HeaderMap) -> Result<HeaderV
         state.store.delete(KIND, &crypto::secret_key(&id)).await?;
     }
     Ok(set_cookie(state, SESSION_COOKIE, "", Some(0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_sessions_survive_upgrade_until_revoked() {
+        let session: BrowserSession =
+            serde_json::from_str(r#"{"user_id":"@alice:example.org","authenticated_at":5}"#)
+                .unwrap();
+        assert!(session.valid_in(None));
+        assert!(session.valid_in(Some(&Epoch::Before(5))));
+        assert!(!session.valid_in(Some(&Epoch::Before(6))));
+        assert!(!session.valid_in(Some(&Epoch::Generation("new".into()))));
+    }
 }

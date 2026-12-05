@@ -206,6 +206,14 @@ async fn a_signed_in_browser_goes_straight_to_consent() {
         )
         .await;
     assert!(r.location().contains("/login?"), "{}", r.location());
+    let login = r.location();
+    let form = b.get(&login).await;
+    let next = form.hidden("next");
+    let req = next.strip_prefix("authorize:").unwrap();
+    let consent = format!("consent?req={req}");
+    assert_eq!(b.get(&consent).await.location(), login);
+    b.login(&login, "alice", PASSWORD).await;
+    assert_eq!(b.get(&consent).await.status, StatusCode::OK);
 }
 
 #[tokio::test]

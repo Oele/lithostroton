@@ -118,6 +118,17 @@ pub(crate) async fn generation(
     })
 }
 
+/// The user ID a sign-in name most likely stands for: its localpart, lowercased, on this
+/// server, as hosts commonly normalise it. A guess, to read the account's generation before
+/// its password is checked; the check tells whose password it was.
+pub(crate) fn probable_user_id(state: &AppState, username: &str) -> String {
+    format!(
+        "@{}:{}",
+        crate::login::username_key(username),
+        state.config.server_name
+    )
+}
+
 /// Starts a session for an authenticated user and returns its cookie. A new
 /// ID each time: a session ID set before sign-in is never promoted (no session fixation).
 pub(crate) async fn start(
@@ -129,12 +140,17 @@ pub(crate) async fn start(
         Some(mail) => mail.credential_version(user_id).await?,
         None => None,
     };
-    start_versioned(state, user_id, version, authenticated_for).await
+    let generation = generation(state, user_id).await?;
+    start_versioned(state, user_id, generation, version, authenticated_for).await
 }
 
+/// Starts a session with the generation and credential version of its sign-in. A password
+/// sign-in reads the generation before the password check, so that a password change that
+/// lands between the check and this session revokes this session too.
 pub(crate) async fn start_versioned(
     state: &AppState,
     user_id: &str,
+    generation: Option<String>,
     credential_version: Option<String>,
     authenticated_for: Option<&str>,
 ) -> Result<HeaderValue, OAuthError> {
@@ -143,7 +159,7 @@ pub(crate) async fn start_versioned(
         user_id: user_id.to_owned(),
         authenticated_for: authenticated_for.map(str::to_owned),
         authenticated_at: state.unix(),
-        generation: generation(state, user_id).await?,
+        generation,
         credential_version,
     };
     loop {

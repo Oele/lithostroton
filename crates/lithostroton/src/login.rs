@@ -318,7 +318,17 @@ pub(crate) async fn login_submit(
     {
         return limited();
     }
-    let checked = match state.host.account_email() {
+    // The generation of the account's browser sessions is read before its password is
+    // checked: a password change that revokes them while this sign-in is checked revokes this
+    // session too.
+    let expected = verified_id
+        .clone()
+        .unwrap_or_else(|| session::probable_user_id(&state, identifier));
+    let mut generation = match session::generation(&state, &expected).await {
+        Ok(g) => g,
+        Err(e) => return oauth_failed(&state, e),
+    };
+    let check = async || match state.host.account_email() {
         Some(mail) => mail
             .check_password_versioned(identifier, password)
             .await
@@ -329,6 +339,20 @@ pub(crate) async fn login_submit(
             .await
             .map(|user| user.map(|user| (user, None))),
     };
+    let mut checked = check().await;
+    if let Ok(Some((user, _))) = &checked
+        && user.user_id != expected
+    {
+        // the host knows the name as another user ID: check again after reading its generation
+        let user_id = user.user_id.clone();
+        generation = match session::generation(&state, &user_id).await {
+            Ok(g) => g,
+            Err(e) => return oauth_failed(&state, e),
+        };
+        checked = check()
+            .await
+            .map(|c| c.filter(|(user, _)| user.user_id == user_id));
+    }
     let (user, version) = match checked {
         Ok(Some((user, version)))
             if by_email.is_none() || verified_id.as_deref() == Some(&user.user_id) =>
@@ -349,8 +373,14 @@ pub(crate) async fn login_submit(
         }
         Err(e) => return host_failed(&state, e),
     };
-    match session::start_versioned(&state, &user.user_id, version, next.authorization_request())
-        .await
+    match session::start_versioned(
+        &state,
+        &user.user_id,
+        generation,
+        version,
+        next.authorization_request(),
+    )
+    .await
     {
         Ok(cookie) => {
             tracing::info!(user_id = %user.user_id, "signed in");

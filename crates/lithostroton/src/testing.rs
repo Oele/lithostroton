@@ -155,6 +155,7 @@ pub struct MemoryHost {
     access_ttl: Duration,
     email_enabled: AtomicBool,
     external_identities_enabled: AtomicBool,
+    deactivation_enabled: AtomicBool,
     state: Mutex<HostState>,
 }
 
@@ -166,6 +167,7 @@ impl MemoryHost {
             access_ttl: Duration::from_secs(300),
             email_enabled: AtomicBool::new(false),
             external_identities_enabled: AtomicBool::new(false),
+            deactivation_enabled: AtomicBool::new(true),
             state: Mutex::new(HostState::default()),
         }
     }
@@ -198,6 +200,11 @@ impl MemoryHost {
             },
         );
         id
+    }
+
+    /// Stops offering [`AccountDeactivation`] (offered by default).
+    pub fn disable_account_deactivation(&self) {
+        self.deactivation_enabled.store(false, Ordering::Relaxed);
     }
 
     /// Deactivates a user and ends their sessions.
@@ -385,7 +392,9 @@ impl Host for MemoryHost {
     }
 
     fn account_deactivation(&self) -> Option<&dyn AccountDeactivation> {
-        Some(self)
+        self.deactivation_enabled
+            .load(Ordering::Relaxed)
+            .then_some(self)
     }
 
     async fn check_password(

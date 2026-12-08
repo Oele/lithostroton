@@ -4,6 +4,8 @@
 
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
+pub mod wrapped;
+
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use axum::{Router, body::Body};
@@ -11,11 +13,12 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use lithostroton::{
-    Config, Embedded, MemoryStore,
+    Config, Embedded, Host, MemoryStore,
     testing::{ManualClock, MemoryHost},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use wrapped::Wrapped;
 
 pub const ISSUER: &str = "https://hs.example.org/_lithostroton/";
 pub const PREFIX: &str = "/_lithostroton";
@@ -91,6 +94,30 @@ impl Lab {
         tweak: impl FnOnce(&mut Config),
         setup: impl FnOnce(&MemoryHost),
     ) -> Lab {
+        Self::build(tweak, setup, |host, _| host).await
+    }
+
+    /// A lab whose lithostroton calls a [`Wrapped`] host around `lab.host`.
+    pub async fn with_wrapped_host(tweak: impl FnOnce(&mut Config)) -> (Lab, Arc<Wrapped>) {
+        let mut wrapped = None;
+        let lab = Self::build(
+            tweak,
+            |_| {},
+            |host, store| {
+                let w = Arc::new(Wrapped::new(host, store));
+                wrapped = Some(w.clone());
+                w
+            },
+        )
+        .await;
+        (lab, wrapped.unwrap())
+    }
+
+    async fn build(
+        tweak: impl FnOnce(&mut Config),
+        setup: impl FnOnce(&MemoryHost),
+        wrap: impl FnOnce(Arc<MemoryHost>, Arc<MemoryStore>) -> Arc<dyn Host>,
+    ) -> Lab {
         let clock = ManualClock::new();
         let host = Arc::new(MemoryHost::new("example.org", clock.clock()));
         let alice = host.add_user("alice", PASSWORD);
@@ -99,7 +126,7 @@ impl Lab {
         config.clock = clock.clock();
         tweak(&mut config);
         setup(&host);
-        let embedded = Embedded::start(config, host.clone(), store.clone())
+        let embedded = Embedded::start(config, wrap(host.clone(), store.clone()), store.clone())
             .await
             .unwrap();
         let app = Router::new()

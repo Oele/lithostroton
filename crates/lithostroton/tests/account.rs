@@ -6,7 +6,7 @@ mod common;
 
 use common::*;
 use http::StatusCode;
-use lithostroton::Host;
+use lithostroton::{AccountDeactivation, Host};
 use serde_json::json;
 
 async fn signed_in_browser(lab: &Lab) -> Browser<'_> {
@@ -298,6 +298,147 @@ async fn deactivate_ends_browser_and_device_sessions_and_passes_erasure_choice()
 }
 
 #[tokio::test]
+async fn deactivation_is_not_offered_without_the_host_capability() {
+    let lab = Lab::with_host(|_| {}, |host| host.disable_account_deactivation()).await;
+    let m = lab.metadata().await;
+    assert!(
+        !m["account_management_actions_supported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a == "org.matrix.account_deactivate"),
+        "{m}"
+    );
+    let mut b = signed_in_browser(&lab).await;
+    let overview = b.get("account/").await;
+    assert_eq!(overview.status, StatusCode::OK);
+    assert!(!overview.body.contains("account/deactivate"));
+    let r = b.get("account/?action=org.matrix.account_deactivate").await;
+    assert_eq!(r.status, StatusCode::OK, "the overview");
+    assert!(!r.body.contains("account/deactivate"));
+    assert_eq!(
+        b.get("account/deactivate").await.status,
+        StatusCode::NOT_FOUND
+    );
+    let r = b
+        .post("account/deactivate", &[("password", PASSWORD)])
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert!(lab.host.user(&lab.alice).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn deactivation_password_shares_the_password_rate_limits() {
+    let lab = Lab::new().await;
+    let mut b = signed_in_browser(&lab).await;
+    let page = b.get("account/deactivate").await;
+    let csrf = form_csrf(&page, "account/deactivate");
+    // the sign-in used one of alice's five
+    for _ in 0..4 {
+        let r = b
+            .post(
+                "account/deactivate",
+                &[("csrf", &csrf), ("password", "wrong")],
+            )
+            .await;
+        assert!(r.body.contains("That password is not right."), "{}", r.body);
+    }
+    let r = b
+        .post(
+            "account/deactivate",
+            &[("csrf", &csrf), ("password", PASSWORD)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.contains("Too many attempts"), "{}", r.body);
+    assert!(lab.host.user(&lab.alice).await.unwrap().is_some());
+    // the sign-in form counts the same guesses, from any address
+    let mut other = lab.browser();
+    other.ip = "198.51.100.7".into();
+    let r = other.login("login", "alice", PASSWORD).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+}
+
+#[tokio::test]
+async fn deactivation_ends_pending_grants_and_a_repeat_is_harmless() {
+    let lab = Lab::new().await;
+    let client = lab.register_web().await;
+    // a code the client has not exchanged yet, and a device the user allowed that has not
+    // polled yet
+    let mut app = signed_in_browser(&lab).await;
+    let pkce = Pkce::new();
+    let code = app
+        .authorize_and_allow(&AuthParams::new(&client, "LAPTOP", &pkce))
+        .await;
+    let d = lab
+        .post_form(
+            "oauth2/device",
+            &[("client_id", &client), ("scope", &scope("PHONE"))],
+        )
+        .await
+        .json();
+    let page = app
+        .get(d["verification_uri_complete"].as_str().unwrap())
+        .await;
+    let form = page
+        .body
+        .split(&format!("action=\"{PREFIX}/link\""))
+        .nth(1)
+        .unwrap();
+    let (link_csrf, user_code) = (
+        hidden_in(form, "csrf").unwrap(),
+        hidden_in(form, "code").unwrap(),
+    );
+    let r = app
+        .post(
+            "link",
+            &[
+                ("csrf", &link_csrf),
+                ("code", &user_code),
+                ("action", "allow"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    let mut b = signed_in_browser(&lab).await;
+    let page = b.get("account/deactivate").await;
+    let csrf = form_csrf(&page, "account/deactivate");
+    let signed_in = b.cookies.clone();
+    let form = [("csrf", csrf.as_str()), ("password", PASSWORD)];
+    let r = b.post("account/deactivate", &form).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    let r = exchange(&lab, &code, &client, WEB_REDIRECT, &pkce.verifier).await;
+    assert_oauth_error(&r, StatusCode::BAD_REQUEST, "invalid_grant");
+    let r = lab
+        .token(&[
+            ("client_id", &client),
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("device_code", d["device_code"].as_str().unwrap()),
+        ])
+        .await;
+    assert_oauth_error(&r, StatusCode::BAD_REQUEST, "invalid_grant");
+    assert!(lab.host.device_ids(&lab.alice).is_empty());
+
+    // the same form again, with the cookie from before: the session is gone
+    b.cookies = signed_in;
+    let r = b.post("account/deactivate", &form).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert!(r.location().contains("/login?"), "{}", r.location());
+    // and a host asked twice, as by two posts at once, keeps the account deactivated
+    lab.host
+        .deactivate_account(&lab.alice, false)
+        .await
+        .unwrap();
+    assert!(lab.host.user(&lab.alice).await.unwrap().is_none());
+    assert_eq!(
+        lab.host.localpart_available("alice").await.unwrap(),
+        lithostroton::Availability::Taken
+    );
+}
+
+#[tokio::test]
 async fn display_name() {
     let lab = Lab::new().await;
     let mut b = signed_in_browser(&lab).await;
@@ -474,6 +615,46 @@ async fn a_password_change_signs_other_browsers_out() {
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     assert_eq!(other.get("account/").await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_password_change_during_sign_in_signs_that_browser_out() {
+    let (lab, host) = Lab::with_wrapped_host(|_| {}).await;
+    host.aliases
+        .lock()
+        .unwrap()
+        .insert("ally".into(), "alice".into());
+
+    let change_after_check = |new: &str| {
+        *host.change_password_after_check.lock().unwrap() = Some(new.to_owned());
+    };
+
+    // the host checks the old password, then the password changes before the session starts
+    change_after_check("new password 1");
+    let mut b = lab.browser();
+    let r = b.login("login?next=account", "alice", PASSWORD).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let r = b.get("account/").await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "signed out by the change");
+    assert!(r.location().contains("/login?"));
+
+    // a name the host knows as another user ID: only a check after reading that account's
+    // generation counts
+    change_after_check("new password 2");
+    let mut b = lab.browser();
+    let r = b
+        .login("login?next=account", "ally", "new password 1")
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(r.body.contains("Wrong username or password"));
+
+    // without a change, both names sign in
+    for name in ["ally", "alice"] {
+        let mut b = lab.browser();
+        let r = b.login("login?next=account", name, "new password 2").await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+        assert_eq!(b.get("account/").await.status, StatusCode::OK, "{name}");
+    }
 }
 
 #[tokio::test]

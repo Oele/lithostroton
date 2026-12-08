@@ -58,12 +58,15 @@ lithostroton's own state (registered clients, sign-ins in progress, browser sess
 
 To support OAuth sign-in for administrative tools, implement `AdminAuthorization` and
 return it from `Host::admin_authorization`. A tool requests `urn:synapse:admin:*` together
-with its normal Matrix API and device scopes. Code and device sign-in show a separate
-administrator-access warning and require explicit consent. The host checks the user and
-client when approving the request, issuing tokens and rotating them. Its admin API must
-check each token's granted scope, client and current permission before performing the
-requested operation. A normal OAuth session stays an ordinary session even for a server
-administrator. Hosts without this capability reject the scope.
+with its normal Matrix API and device scopes. Only the authorization code grant accepts the
+scope: its consent page shows a separate administrator-access warning and requires explicit
+consent. The device authorization grant refuses it, since its tokens go to whoever polls and
+a public client's `client_id` is no identity (identical metadata gets the same one).
+lithostroton and the host check the user and client when approving the request, issuing
+tokens and rotating them. The host's admin API must check each token's granted scope, client
+and current permission before performing the requested operation. A normal OAuth session
+stays an ordinary session even for a server administrator. Hosts without this capability
+reject the scope.
 
 ```rust
 let config = lithostroton::Config::new(

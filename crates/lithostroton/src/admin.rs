@@ -16,9 +16,17 @@ pub const ADMIN_SCOPE: &str = "urn:synapse:admin:*";
 /// and the user's current administrative privileges to decide whether to authorize a pair.
 /// Check the current policy and the token's actual granted scope on **every admin API call**.
 /// Granting a role later must never elevate an ordinary session.
+///
+/// A public client's `client_id` is not an identity: clients do not authenticate, and anyone
+/// who registers identical metadata gets the same `client_id`. What a trusted `client_id`
+/// guarantees is where its tokens go: lithostroton grants [`ADMIN_SCOPE`] only through the
+/// authorization code grant, whose code reaches only a redirect URI of the registration, and
+/// refuses it on the device authorization grant, whose tokens go to whoever polls. Trust a
+/// registration only for redirect URIs that nobody else can receive.
 #[async_trait]
 pub trait AdminAuthorization: Send + Sync {
-    /// May this active user give this particular client administrative access?
+    /// May this active user give this particular client administrative access? Asked on the
+    /// consent page and again before tokens are issued or refreshed.
     async fn allows(&self, user_id: &str, client_id: &str) -> Result<bool, HostError>;
 
     /// In the same transaction as issuing the tokens, recheck user and client eligibility,
@@ -42,6 +50,9 @@ pub trait AdminAuthorization: Send + Sync {
 pub(crate) fn requested(scope: &str) -> bool {
     scope.split(' ').any(|s| s == ADMIN_SCOPE)
 }
+
+/// Why the device authorization endpoint refuses [`ADMIN_SCOPE`].
+pub(crate) const DEVICE_REFUSED: &str = "administrator access needs the authorization code grant";
 
 pub(crate) async fn allowed(state: &AppState, user: &str, client: &str) -> Result<bool, HostError> {
     match state.host.admin_authorization() {

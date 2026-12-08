@@ -144,7 +144,13 @@ async fn device_authorization(
     let Some(scope_str) = params.get("scope") else {
         return Err(OAuthError::invalid_scope("scope is required"));
     };
-    let scope = scope::parse_login_scope(scope_str, state.host.admin_authorization().is_some())
+    // The tokens of a device grant go to whoever polls with the device code, wherever it is,
+    // and a public client's ID is no proof of who that is: one click on a link someone sent
+    // would hand them administrator access.
+    if state.host.admin_authorization().is_some() && crate::admin::requested(scope_str) {
+        return Err(OAuthError::invalid_scope(crate::admin::DEVICE_REFUSED));
+    }
+    let scope = scope::parse_login_scope(scope_str, false)
         .map_err(|e| OAuthError::invalid_scope(e.to_string()))?;
 
     let ttl = state.config.lifetimes.device_code;
@@ -219,6 +225,12 @@ pub(crate) async fn device_code_grant(
         return Err(OAuthError::invalid_grant(
             "the device code was issued to another client",
         ));
+    }
+    if crate::admin::requested(&grant.scope) {
+        // requested before the endpoint refused administrator access
+        state.store.delete(KIND_GRANT, &key).await?;
+        forget_poll(state, &key);
+        return Err(OAuthError::invalid_grant(crate::admin::DEVICE_REFUSED));
     }
     if state.unix() >= grant.expires_at {
         return Err(OAuthError::expired_token());
@@ -298,7 +310,8 @@ fn forget_poll(state: &AppState, key: &str) {
         .remove(key);
 }
 
-/// The grant of a user code that is still waiting for the user.
+/// The grant of a user code that is still waiting for the user. A grant for administrator
+/// access, requested before the device authorization endpoint refused it, is not one.
 async fn pending_grant(
     state: &AppState,
     user_code: &str,
@@ -313,7 +326,10 @@ async fn pending_grant(
     else {
         return Ok(None);
     };
-    if read.value.status != GrantStatus::Pending || state.unix() >= read.value.expires_at {
+    if read.value.status != GrantStatus::Pending
+        || state.unix() >= read.value.expires_at
+        || crate::admin::requested(&read.value.scope)
+    {
         return Ok(None);
     }
     Ok(Some((key.value, read)))
@@ -381,7 +397,7 @@ pub(crate) async fn link_form(
     let Some(code) = normalize_user_code(&typed) else {
         return invalid();
     };
-    let (key, read) = match pending_grant(&state, &code).await {
+    let (_, read) = match pending_grant(&state, &code).await {
         Ok(Some(g)) => g,
         Ok(None) => return invalid(),
         Err(_) => return unavailable(&state),
@@ -403,15 +419,6 @@ pub(crate) async fn link_form(
         Err(e) => return host_failed(&state, e),
     };
     let csrf = Csrf::of(&state, &headers);
-    let admin = crate::admin::requested(&grant.scope);
-    let eligible = if admin {
-        match crate::admin::allowed(&state, &current.user.user_id, &client.client_id).await {
-            Ok(p) => p,
-            Err(_) => return unavailable(&state),
-        }
-    } else {
-        true
-    };
     let body = format!(
         "{whoami}<p>A device asks to sign in to your Matrix account.</p>\n\
          <div class=\"card\"><p>Check that the device shows this code:</p>\n\
@@ -420,13 +427,13 @@ pub(crate) async fn link_form(
          <ul><li>read and send your messages, and everything else your account can do on \
          {server}, for as long as it stays signed in,</li>\n\
          <li>as a new session with the device ID <strong class=\"uri\">{device}</strong>.</li></ul>\n\
-         {replace}{admin_warning}{unavailable_warning}\
+         {replace}\
          <p><strong>Only allow it if the device is in front of you and you started signing it in \
          yourself.</strong> Nobody else needs this code: if someone sent you this link or the \
          code, deny.</p>\n\
          <div class=\"actions\">\n\
-         <form method=\"post\" action=\"{action}\">{csrf}{codefield}{allow}{confirmation}\
-         <button type=\"submit\"{disabled}>{button}</button></form>\n\
+         <form method=\"post\" action=\"{action}\">{csrf}{codefield}{allow}\
+         <button type=\"submit\">Allow</button></form>\n\
          <form method=\"post\" action=\"{action}\">{csrf}{codefield}{deny}\
          <button type=\"submit\" class=\"secondary\">Deny</button></form>\n</div>\n",
         whoami = pages::signed_in_as(
@@ -446,23 +453,6 @@ pub(crate) async fn link_form(
             ""
         },
         action = esc(&state.path("link")),
-        admin_warning = if admin { crate::admin::WARNING } else { "" },
-        unavailable_warning = if eligible {
-            ""
-        } else {
-            "<p>Your account cannot grant this application administrator access.</p>"
-        },
-        confirmation = if admin && eligible {
-            crate::admin::confirmation(&state, &csrf, &key, &current.user.user_id)
-        } else {
-            String::new()
-        },
-        disabled = if eligible { "" } else { " disabled" },
-        button = if admin {
-            "Allow administrator access"
-        } else {
-            "Allow"
-        },
         csrf = hidden("csrf", &csrf.token(&state, "link")),
         codefield = hidden("code", &code),
         allow = hidden("action", "allow"),
@@ -525,23 +515,8 @@ pub(crate) async fn link_submit(
         Ok(None) => return gone(),
         Err(_) => return unavailable(&state),
     };
+    let allow = form.get("action") == Some("allow");
     let mut grant = read.value.clone();
-    let mut allow = form.get("action") == Some("allow");
-    if allow && crate::admin::requested(&grant.scope) {
-        allow = match crate::admin::allowed(&state, &current.user.user_id, &grant.client_id).await {
-            Ok(eligible) => {
-                eligible
-                    && crate::admin::confirmed(
-                        &state,
-                        &headers,
-                        &key,
-                        &current.user.user_id,
-                        form.get("admin_confirmation"),
-                    )
-            }
-            Err(_) => return unavailable(&state),
-        };
-    }
     grant.status = if allow {
         GrantStatus::Approved {
             user_id: current.user.user_id.clone(),

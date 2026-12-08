@@ -25,6 +25,11 @@ impl MemoryHost {
         }
     }
 
+    /// Turn administrative OAuth off again, forgetting every permission.
+    pub fn disable_admin_authorization(&self) {
+        self.lock().admin_grants = None;
+    }
+
     /// Check the exact token scope, client and current role as an admin API would.
     pub fn permits_admin_request(&self, access_token: &str) -> bool {
         let mut s = self.lock();

@@ -239,10 +239,7 @@ pub(crate) async fn start_session(
         scope: scope.to_owned(),
     };
     if crate::admin::requested(scope) {
-        let admin = state
-            .host
-            .admin_authorization()
-            .ok_or_else(|| OAuthError::invalid_grant("administrator access is disabled"))?;
+        let admin = admin_policy(state, user_id, &client.client_id).await?;
         if state.host.account_email().is_some() != credential_version.is_some() {
             return Err(OAuthError::invalid_grant("sign in again"));
         }
@@ -257,6 +254,31 @@ pub(crate) async fn start_session(
         None if credential_version.is_none() => Ok(state.host.create_session(new).await?),
         None => Err(OAuthError::invalid_grant("sign in again")),
     }
+}
+
+/// The host's administrator policy, if it still lets this user give this client administrator
+/// access. Asked before every issue and refresh of administrator tokens, whatever the host's
+/// own issuing operations check: the consent page's answer is not enough.
+async fn admin_policy<'a>(
+    state: &'a AppState,
+    user_id: &str,
+    client_id: &str,
+) -> Result<&'a dyn crate::AdminAuthorization, OAuthError> {
+    let admin = state
+        .host
+        .admin_authorization()
+        .ok_or_else(|| OAuthError::invalid_grant("administrator access is disabled"))?;
+    if !admin.allows(user_id, client_id).await? {
+        tracing::info!(
+            user_id,
+            client_id,
+            "administrator access is no longer allowed: tokens refused"
+        );
+        return Err(OAuthError::invalid_grant(
+            "administrator access is not allowed for this account and application",
+        ));
+    }
+    Ok(admin)
 }
 
 async fn refresh_token(
@@ -303,11 +325,8 @@ async fn refresh_token(
         ));
     }
     let tokens = if crate::admin::requested(&scope) {
-        let admin = state
-            .host
-            .admin_authorization()
-            .ok_or_else(|| OAuthError::invalid_grant("administrator access is disabled"))?;
-        admin
+        admin_policy(state, &session.user_id, &client.client_id)
+            .await?
             .refresh_admin_session(refresh, &client.client_id)
             .await?
     } else {

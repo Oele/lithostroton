@@ -100,7 +100,9 @@ Lithostroton discovers the configured provider, uses authorization code with PKC
 and verifies the signed ID token. The host stores a unique mapping from the external
 issuer and subject to an active Matrix account. Users can link or disconnect a
 provider from their account page after confirming their local password. Hosts can
-also provision a mapping for an existing account.
+also provision a mapping for an existing account. The provider's discovery document and
+keys are cached for ten minutes; an ID token signed with a key not in the cache fetches the
+keys again, at most once a minute.
 
 For a hosted CAPTCHA widget, set `registration_policy.captcha` to a
 `CaptchaConfig::new(provider, site_key, secret)?`. Choose `CaptchaProvider::Turnstile`,
@@ -119,7 +121,8 @@ this evidence. The `testing::MemoryHost` implementation covers these requirement
 Startup checks that the configured self-registration requirements are supported by the host.
 
 `lithostroton::testing` (feature `testing`) has an in-memory `Host` and `check_host`, a suite
-of checks a homeserver can run against its own `Host` implementation.
+of checks a homeserver can run against its own `Host` implementation, and
+`check_external_identities` for the external-identity map, with two users.
 
 ## Tests
 

@@ -7,6 +7,8 @@ mod email;
 mod identities;
 mod registration;
 
+pub use identities::check_external_identities;
+
 use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
@@ -589,7 +591,8 @@ fn call<T>(r: Result<T, HostError>, what: &str) -> Result<T, ContractViolation> 
 /// ending sessions. It needs an existing user who may sign in, with their password, and
 /// [`Host::authenticate`] to stand for a request made with an access token. It creates and
 /// ends sessions with device IDs starting `LITHOCHECK`, which hold `+` and `/` as the device IDs
-/// of sign-in with a QR code do.
+/// of sign-in with a QR code do. If the host offers [`crate::ExternalIdentities`], it also
+/// checks that capability with this user; [`check_external_identities`] checks it with two.
 pub async fn check_host(
     host: &dyn Host,
     username: &str,
@@ -778,6 +781,9 @@ pub async fn check_host(
         host.end_session(&user.user_id, &device).await,
         "end_session of an ended session",
     )?;
+    if let Some(ids) = host.external_identities() {
+        identities::check_alone(ids, &user.user_id).await?;
+    }
     Ok(())
 }
 

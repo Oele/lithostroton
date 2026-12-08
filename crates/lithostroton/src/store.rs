@@ -31,7 +31,7 @@
 //! | `code_used`       | a code that was exchanged (replay detection) | code ttl            |
 //! | `device_grant`    | a device authorization request               | device code ttl     |
 //! | `user_code`       | device grant by user code                    | device code ttl     |
-//! | `registration_captcha` | browser-bound proof for one sign-up    | ten minutes        |
+//! | `registration_captcha` | browser-bound proof for one sign-up    | ten minutes, or until the last code it sent expires |
 //! | `captcha_redeemed` | digest of a redeemed provider response       | ten minutes         |
 //! | `registration_email` | email verification digest for a sign-up form | email code ttl |
 //! | `upstream_oidc`    | browser-bound external sign-in or account link | up to ten minutes |

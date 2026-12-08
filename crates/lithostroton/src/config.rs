@@ -155,13 +155,16 @@ impl RateLimit {
 /// count per /64.
 #[derive(Clone, Debug)]
 pub struct RateLimits {
-    /// Email code requests per client IP and per recipient, shared across email flows.
+    /// Email code requests per client IP, shared across email flows.
     pub mail_per_ip: RateLimit,
+    /// Email code requests per recipient, for each flow (address verification, registration,
+    /// recovery) apart, so that one flow cannot hold up another.
     pub mail_per_recipient: RateLimit,
     /// Password checks per client address (the sign-in form, the password change).
     pub password_per_address: RateLimit,
     /// Password checks per username, whatever the address: against guessing one account's
-    /// password from many addresses.
+    /// password from many addresses. Sign-ins by the account's verified email addresses
+    /// count in a second bucket of this size, which answers as a wrong password when empty.
     pub password_per_user: RateLimit,
     /// Requests to the token endpoint per client address. Over the limit a refresh is
     /// answered 503 rather than 429: the specification has clients treat a 4xx answer to a

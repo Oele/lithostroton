@@ -307,17 +307,30 @@ pub(crate) async fn login_submit(
     } else {
         None
     };
-    // All verified addresses of an account share the username's password-guess limit.
     // An unknown mailbox still gets an ordinary password check, whose result is discarded.
     let identifier = verified_id.as_deref().unwrap_or(username);
-    if state
-        .limits
-        .password_user
-        .check(&username_key(identifier))
-        .is_err()
-    {
-        return limited();
-    }
+    // All verified addresses of an account share one password-guess limit, apart from the
+    // username's: if either answer showed the other's limit, it would tell which account
+    // owns an address. Over it an address is answered as a wrong password, after a check
+    // with a password that cannot match, which takes as long as a real one.
+    let email_key = match (by_email, &verified_id) {
+        (Some(_), Some(owner)) => Some(format!("email:{}", username_key(owner))),
+        (Some((_, address)), None) => Some(format!("email:{}", address.to_ascii_lowercase())),
+        (None, _) => None,
+    };
+    let limit = &state.limits.password_user;
+    let over_limit = match email_key {
+        Some(key) => limit.check(&key).is_err(),
+        None if limit.check(&username_key(identifier)).is_err() => return limited(),
+        None => false,
+    };
+    let unmatchable;
+    let password = if over_limit {
+        unmatchable = crate::crypto::random_secret();
+        &unmatchable
+    } else {
+        password
+    };
     // The generation of the account's browser sessions is read before its password is
     // checked: a password change that revokes them while this sign-in is checked revokes this
     // session too.
@@ -355,21 +368,21 @@ pub(crate) async fn login_submit(
     }
     let (user, version) = match checked {
         Ok(Some((user, version)))
-            if by_email.is_none() || verified_id.as_deref() == Some(&user.user_id) =>
+            if !over_limit
+                && (by_email.is_none() || verified_id.as_deref() == Some(&user.user_id)) =>
         {
             (user, version)
         }
         Ok(_) => {
             tracing::info!("sign-in with a wrong username or password");
-            return login_page(
-                &state,
-                &csrf,
-                &next,
-                Some(username),
-                Some("Wrong username or password."),
-            )
-            .status(StatusCode::BAD_REQUEST)
-            .render(&state);
+            let message = if by_email.is_some() {
+                "Wrong username or password. After several failed attempts, wait a minute before trying again."
+            } else {
+                "Wrong username or password."
+            };
+            return login_page(&state, &csrf, &next, Some(username), Some(message))
+                .status(StatusCode::BAD_REQUEST)
+                .render(&state);
         }
         Err(e) => return host_failed(&state, e),
     };
@@ -546,6 +559,8 @@ pub(crate) async fn register_submit(
         }
         Err(e) => return host_failed(&state, e),
     }
+    // The CAPTCHA proof checked above lives as long as every code it sent, so consuming it
+    // after the email proof does not fail on time and leave the user without either.
     let verified_email = match crate::registration_email::verified(&state, &csrf, &form).await {
         Ok(email) => email,
         Err(HostError::Refused(reason)) => return refuse(&reason, StatusCode::BAD_REQUEST),

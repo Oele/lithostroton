@@ -11,7 +11,7 @@ use crate::{
     form::Params,
     host::HostError,
     http_util::{Csrf, Peer, check_form, see_other},
-    login::{AccountPage, bad_form, unavailable},
+    login::{AccountPage, Next, bad_form, unavailable},
     pages::{self, Page, esc, hidden},
     session,
     state::AppState,
@@ -71,6 +71,9 @@ pub enum EmailVerification<'a> {
 pub trait AccountEmail: Send + Sync {
     /// Check the password and read the credential version in the same database snapshot.
     /// Rotate this opaque version atomically when changing a password or deactivating a user.
+    /// lithostroton also calls this with an address no account owns, and with a password
+    /// that cannot match, so that sign-in by email takes as long for unknown addresses and
+    /// over its rate limit: take as long as for a wrong password of a known user.
     async fn check_password_versioned(
         &self,
         username: &str,
@@ -166,12 +169,32 @@ pub(crate) fn normalize_address(raw: &str) -> Option<String> {
     Some(format!("{local}@{}", domain.to_ascii_lowercase()))
 }
 
-pub(crate) fn allow_mail(state: &AppState, peer: &Peer, address: &str) -> bool {
+/// What a mail is for. A recipient has a bucket for each, so that requests that need no
+/// sign-in or CAPTCHA (recovery) cannot hold up a code for another purpose.
+#[derive(Clone, Copy)]
+pub(crate) enum MailPurpose {
+    Account,
+    Registration,
+    Recovery,
+}
+
+pub(crate) fn allow_mail(
+    state: &AppState,
+    peer: &Peer,
+    address: &str,
+    purpose: MailPurpose,
+) -> bool {
+    let purpose = match purpose {
+        MailPurpose::Account => "account",
+        MailPurpose::Registration => "registration",
+        MailPurpose::Recovery => "recovery",
+    };
+    let recipient = crypto::secret_key(&address.to_ascii_lowercase());
     state.limits.mail_ip.check(&peer.0).is_ok()
         && state
             .limits
             .mail_recipient
-            .check(&crypto::secret_key(&address.to_ascii_lowercase()))
+            .check(&format!("{purpose}:{recipient}"))
             .is_ok()
 }
 
@@ -274,7 +297,7 @@ pub(crate) async fn address_submit(
     }
     match form.get("action") {
         Some("send") => {
-            if !allow_mail(&state, &peer, &address) {
+            if !allow_mail(&state, &peer, &address, MailPurpose::Account) {
                 return pages::error(
                     &state,
                     StatusCode::TOO_MANY_REQUESTS,
@@ -375,7 +398,7 @@ pub(crate) async fn recover_submit(
             let Some(address) = form.get("address").and_then(normalize_address) else {
                 return refused(&state, "Enter a valid email address.");
             };
-            if allow_mail(&state, &peer, &address)
+            if allow_mail(&state, &peer, &address, MailPurpose::Recovery)
                 && mail
                     .enqueue_reset(&address, &EmailCode::new(&state, "recover"))
                     .await
@@ -432,8 +455,9 @@ pub(crate) async fn recover_submit(
             {
                 Ok(true) => {
                     let body = format!(
-                        "<p>Your password has changed. <a href=\"{}\">Sign in</a> using your new password.</p>",
-                        esc(&state.path("login"))
+                        "<p>Your password has changed. <a href=\"{}\">Sign in</a> using your new password.</p>{}",
+                        esc(&state.path("login")),
+                        linked_identities(&state, &user_id).await
                     );
                     Page::new("Password reset", body).render(&state)
                 }
@@ -447,6 +471,49 @@ pub(crate) async fn recover_submit(
         }
         _ => bad_form(&state),
     }
+}
+
+/// After a recovery, the external accounts that can still sign in without the password: one
+/// added by someone who had the old password survives the reset.
+async fn linked_identities(state: &AppState, user_id: &str) -> String {
+    let Some(host) = state.host.external_identities() else {
+        return String::new();
+    };
+    let list = match host.linked(user_id).await {
+        Ok(links) if links.is_empty() => return String::new(),
+        Ok(links) => links
+            .iter()
+            .map(|(issuer, subject)| {
+                let label = state
+                    .config
+                    .oidc_providers
+                    .iter()
+                    .find(|p| &p.issuer == issuer)
+                    .map_or(issuer.as_str(), |p| p.label.as_str());
+                format!("<li>{} &middot; {}</li>", esc(label), esc(subject))
+            })
+            .collect::<String>(),
+        Err(e) => {
+            tracing::warn!(error = %e, "the homeserver failed to list linked identities");
+            String::new()
+        }
+    };
+    let list = if list.is_empty() {
+        "<p>Check which external accounts can sign in to your account.</p>".to_owned()
+    } else {
+        format!(
+            "<p>These external accounts can still sign in to your account without the password:</p><ul>{list}</ul>"
+        )
+    };
+    let manage = if state.config.account_management {
+        format!(
+            "<p>If you do not recognise one, <a href=\"{}\">sign in and disconnect it</a>.</p>",
+            esc(&Next::Account(AccountPage::Identities).login_path(state))
+        )
+    } else {
+        String::new()
+    };
+    format!("<h2>External sign-in</h2>{list}{manage}")
 }
 
 #[cfg(test)]

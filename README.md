@@ -87,7 +87,8 @@ a minimum password length and agreement to a particular version of the server's 
 The username lists match exact localparts. The email lists match exact addresses or
 `@domain` (all addresses at that domain) and require mailbox verification at registration.
 Usernames, domain names and bans ignore ASCII case. An exact allowed mailbox preserves
-case before the `@`, and a ban overrides an allowance. Email restrictions
+case before the `@`, and a ban overrides an allowance. All matches are exact: no
+plus-addressing (`user+tag@`) or subdomain matching. Email restrictions
 also apply when adding an address to an existing account. The password minimum applies to
 registration, changes and recovery, alongside the host's password policy.
 
@@ -106,8 +107,9 @@ For a hosted CAPTCHA widget, set `registration_policy.captcha` to a
 `CaptchaConfig::new(provider, site_key, secret)?`. Choose `CaptchaProvider::Turnstile`,
 `CaptchaProvider::Hcaptcha` or `CaptchaProvider::RecaptchaV2` and register the issuer's
 hostname with that provider. The challenge page loads the provider's widget and checks
-its response using the provider's HTTPS verification service. The password form is served
-on a separate page. Hosts that provide their own verification transport can use
+its response using the provider's HTTPS verification service, including the hostname it
+ran on. The password form is served on a separate page, and one solved check sends at
+most three registration codes. Hosts that provide their own verification transport can use
 `CaptchaConfig::with_verifier`.
 
 Implement `Host::register_user` and return true from `Host::supports_registration_evidence`

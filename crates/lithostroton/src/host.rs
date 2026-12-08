@@ -154,7 +154,8 @@ pub enum HostError {
 pub trait AccountDeactivation: Send + Sync {
     /// Deactivates the account and ends all its devices, access and refresh tokens. The host
     /// must refuse sign-in and new sessions, including grants redeemed concurrently, remove
-    /// the account's verified addresses, and keep the Matrix ID reserved. If `erase` is set,
+    /// the account's verified addresses and its linked external identities
+    /// ([`crate::ExternalIdentities`]), and keep the Matrix ID reserved. If `erase` is set,
     /// apply Matrix's content-erasure semantics (`POST /_matrix/client/v3/account/deactivate`).
     /// A retry of a completed deactivation is harmless.
     async fn deactivate_account(&self, user_id: &str, erase: bool) -> Result<(), HostError>;

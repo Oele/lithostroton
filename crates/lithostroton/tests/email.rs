@@ -62,8 +62,21 @@ async fn recovery(browser: &mut Browser<'_>, fields: &[(&str, &str)]) -> Resp {
     browser.post("recover", &fields).await
 }
 
+fn reset_with(code: &str) -> [(&str, &str); 4] {
+    [
+        ("action", "reset"),
+        ("code", code),
+        ("new", "replacement password"),
+        ("new2", "replacement password"),
+    ]
+}
+
 async fn add_address(lab: &Lab, browser: &mut Browser<'_>) {
-    let r = email_action(browser, "send", ADDRESS, "", PASSWORD).await;
+    add(lab, browser, ADDRESS).await;
+}
+
+async fn add(lab: &Lab, browser: &mut Browser<'_>, address: &str) {
+    let r = email_action(browser, "send", address, "", PASSWORD).await;
     assert!(
         r.status.is_success() || r.status.is_redirection(),
         "{}",
@@ -71,17 +84,17 @@ async fn add_address(lab: &Lab, browser: &mut Browser<'_>) {
     );
     let message = lab
         .host
-        .take_email_code(ADDRESS)
+        .take_email_code(address)
         .expect("verification email");
     assert!(!message.page.contains(&message.code));
     assert_eq!(message.page, format!("{ISSUER}account/email"));
-    let r = email_action(browser, "verify", ADDRESS, &message.code, PASSWORD).await;
+    let r = email_action(browser, "verify", address, &message.code, PASSWORD).await;
     assert!(
         r.status.is_success() || r.status.is_redirection(),
         "{}",
         r.body
     );
-    assert!(browser.get("account/email").await.body.contains(ADDRESS));
+    assert!(browser.get("account/email").await.body.contains(address));
 }
 
 #[tokio::test]
@@ -122,6 +135,7 @@ async fn verified_mailbox_signs_in_and_recovers_the_account() {
         "{}",
         r.body
     );
+    assert!(!r.body.contains("External sign-in"), "no linked identities");
     assert!(
         !lab.host
             .check_password("alice", PASSWORD)
@@ -240,10 +254,12 @@ async fn hosts_without_email_keep_password_login_and_hide_recovery() {
 }
 
 #[tokio::test]
-async fn username_and_verified_email_share_the_accounts_password_limit() {
+async fn verified_emails_share_a_password_limit_that_does_not_tell_their_owner() {
     use lithostroton::RateLimit;
     use std::time::Duration;
 
+    const SECOND: &str = "second@example.org";
+    const UNKNOWN: &str = "nobody@example.org";
     let lab = Lab::with(|config| {
         config.rate_limits = RateLimits::unlimited();
         config.rate_limits.password_per_user = RateLimit::new(3, Duration::from_secs(10));
@@ -253,26 +269,290 @@ async fn username_and_verified_email_share_the_accounts_password_limit() {
     let mut account = signed_in(&lab).await;
     add_address(&lab, &mut account).await;
     lab.clock.advance(Duration::from_secs(31));
-
+    add(&lab, &mut account, SECOND).await;
+    lab.clock.advance(Duration::from_secs(31));
     let mut guest = lab.browser();
-    for identifier in [ADDRESS, "alice", "@alice:example.org"] {
+    // A wrong password by email reads the same for an address of alice and an unknown one.
+    let same = |r: &Resp, typed: &str, other: &Resp, other_typed: &str| {
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
         assert_eq!(
-            guest
-                .login("login", identifier, "wrong password")
-                .await
-                .status,
-            StatusCode::BAD_REQUEST,
+            r.body.replace(typed, "X"),
+            other.body.replace(other_typed, "X")
         );
+    };
+
+    // Exhausting alice's username limit shows nothing about her addresses.
+    for identifier in ["alice", "@alice:example.org", "alice"] {
+        let r = guest.login("login", identifier, "wrong password").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
     }
-    assert_eq!(
-        guest.login("login", ADDRESS, PASSWORD).await.status,
-        StatusCode::TOO_MANY_REQUESTS,
-    );
+    let r = guest.login("login", "alice", PASSWORD).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    let known = guest.login("login", ADDRESS, "wrong password").await;
+    let unknown = guest.login("login", UNKNOWN, "wrong password").await;
+    same(&known, ADDRESS, &unknown, UNKNOWN);
+    let r = lab.browser().login("login", ADDRESS, PASSWORD).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    lab.clock.advance(Duration::from_secs(31));
+
+    // All of alice's addresses share one limit. Over it, even the right password is answered
+    // as a wrong one, as for an unknown address over its own.
+    for identifier in [ADDRESS, SECOND, ADDRESS] {
+        let r = guest.login("login", identifier, "wrong password").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    }
+    for _ in 0..3 {
+        guest.login("login", UNKNOWN, "wrong password").await;
+    }
+    let unknown = guest.login("login", UNKNOWN, "wrong password").await;
+    for identifier in [ADDRESS, SECOND] {
+        let r = guest.login("login", identifier, PASSWORD).await;
+        same(&r, identifier, &unknown, UNKNOWN);
+    }
+    // and the username's limit is untouched by them
+    let r = guest.login("login", "alice", "wrong password").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = lab.browser().login("login", "alice", PASSWORD).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
     lab.clock.advance(Duration::from_secs(10));
-    assert_eq!(
-        guest.login("login", ADDRESS, PASSWORD).await.status,
-        StatusCode::SEE_OTHER,
+    let r = lab.browser().login("login", SECOND, PASSWORD).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn mail_limits_hold_per_recipient_and_flow() {
+    use lithostroton::RateLimit;
+    use std::time::Duration;
+
+    const OTHER: &str = "other@example.org";
+    let lab = Lab::with_host(
+        |config| {
+            config.registration = true;
+            config.registration_policy.require_email = true;
+            config.rate_limits = RateLimits::unlimited();
+            config.rate_limits.mail_per_recipient = RateLimit::new(3, Duration::from_secs(300));
+        },
+        |host| host.enable_account_email(),
+    )
+    .await;
+    let mut account = signed_in(&lab).await;
+    add_address(&lab, &mut account).await;
+    let mut guest = lab.browser();
+    let request = [("action", "request"), ("address", ADDRESS)];
+    let first = recovery(&mut guest, &request).await;
+    assert!(lab.host.take_email_code(ADDRESS).is_some());
+    for _ in 0..2 {
+        recovery(&mut guest, &request).await;
+        assert!(lab.host.take_email_code(ADDRESS).is_some());
+    }
+    // over the limit, the answer is the same and no mail goes out
+    let over = recovery(&mut guest, &request).await;
+    assert_eq!((over.status, &over.body), (first.status, &first.body));
+    assert!(lab.host.take_email_code(ADDRESS).is_none());
+
+    // Recovery requests anyone can make do not hold up other mail to the same address.
+    for _ in 0..5 {
+        recovery(&mut guest, &[("action", "request"), ("address", OTHER)]).await;
+    }
+    for _ in 0..3 {
+        let r = email_action(&mut account, "send", OTHER, "", PASSWORD).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert!(lab.host.take_email_code(OTHER).is_some());
+    }
+    let r = email_action(&mut account, "send", OTHER, "", PASSWORD).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(lab.host.take_email_code(OTHER).is_none());
+    let mut newcomer = lab.browser();
+    let page = newcomer.get("register").await;
+    let r = newcomer
+        .post(
+            "register/email",
+            &[
+                ("csrf", &csrf_for(&page, "register/email")),
+                ("email", OTHER),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(lab.host.take_email_code(OTHER).is_some());
+}
+
+#[tokio::test]
+async fn mail_limit_per_client_address_covers_every_flow() {
+    use lithostroton::RateLimit;
+    use std::time::Duration;
+
+    let lab = Lab::with(|config| {
+        config.rate_limits = RateLimits::unlimited();
+        config.rate_limits.mail_per_ip = RateLimit::new(3, Duration::from_secs(60));
+    })
+    .await;
+    lab.host.enable_account_email();
+    let mut account = signed_in(&lab).await;
+    add_address(&lab, &mut account).await;
+    let mut guest = lab.browser();
+    let request = [("action", "request"), ("address", ADDRESS)];
+    let first = recovery(&mut guest, &request).await;
+    assert!(lab.host.take_email_code(ADDRESS).is_some());
+    let r = email_action(&mut account, "send", "a@example.org", "", PASSWORD).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(lab.host.take_email_code("a@example.org").is_some());
+    // the fourth mail from this client address, whatever the recipient or the flow
+    let r = email_action(&mut account, "send", "b@example.org", "", PASSWORD).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(lab.host.take_email_code("b@example.org").is_none());
+    let over = recovery(&mut guest, &request).await;
+    assert_eq!((over.status, &over.body), (first.status, &first.body));
+    assert!(lab.host.take_email_code(ADDRESS).is_none());
+    let mut elsewhere = lab.browser();
+    elsewhere.ip = "198.51.100.20".into();
+    recovery(&mut elsewhere, &request).await;
+    assert!(lab.host.take_email_code(ADDRESS).is_some());
+    lab.clock.advance(Duration::from_secs(60));
+    recovery(&mut guest, &request).await;
+    assert!(lab.host.take_email_code(ADDRESS).is_some());
+}
+
+#[tokio::test]
+async fn recovery_codes_are_limited_per_client_address() {
+    use lithostroton::RateLimit;
+    use std::time::Duration;
+
+    let lab = Lab::with(|config| {
+        config.rate_limits = RateLimits::unlimited();
+        config.rate_limits.password_per_address = RateLimit::new(3, Duration::from_secs(60));
+    })
+    .await;
+    lab.host.enable_account_email();
+    let mut account = lab.browser();
+    account.ip = "198.51.100.30".into();
+    account.login("login", "alice", PASSWORD).await;
+    add_address(&lab, &mut account).await;
+    let mut guest = lab.browser();
+    recovery(&mut guest, &[("action", "request"), ("address", ADDRESS)]).await;
+    let code = lab.host.take_email_code(ADDRESS).unwrap().code;
+    for _ in 0..3 {
+        let r = recovery(&mut guest, &reset_with(&"A".repeat(43))).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    }
+    let fields = reset_with(&code);
+    let r = recovery(&mut guest, &fields).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert!(
+        lab.host
+            .check_password("alice", PASSWORD)
+            .await
+            .unwrap()
+            .is_some()
     );
+    lab.clock.advance(Duration::from_secs(60));
+    let r = recovery(&mut guest, &fields).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+#[tokio::test]
+async fn codes_work_only_for_their_user_and_purpose() {
+    const OTHER: &str = "other@example.org";
+    let lab = lab_with_email().await;
+    lab.host.add_user("bob", PASSWORD);
+    let mut alice = signed_in(&lab).await;
+    add_address(&lab, &mut alice).await;
+    let mut bob = lab.browser();
+    assert_eq!(
+        bob.login("login", "bob", PASSWORD).await.status,
+        StatusCode::SEE_OTHER
+    );
+
+    // A code sent for alice does not verify the address for bob.
+    email_action(&mut alice, "send", OTHER, "", PASSWORD).await;
+    let for_alice = lab.host.take_email_code(OTHER).unwrap().code;
+    let r = email_action(&mut bob, "verify", OTHER, &for_alice, PASSWORD).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(!bob.get("account/email").await.body.contains(OTHER));
+
+    // A verification code does not reset a password.
+    let mut guest = lab.browser();
+    let r = recovery(&mut guest, &reset_with(&for_alice)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(
+        lab.host
+            .check_password("alice", PASSWORD)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // and survives the attempt, for alice
+    let r = email_action(&mut alice, "verify", OTHER, &for_alice, PASSWORD).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+
+    // A reset code does not verify an address, for its owner or anyone else.
+    recovery(&mut guest, &[("action", "request"), ("address", ADDRESS)]).await;
+    let reset = lab.host.take_email_code(ADDRESS).unwrap().code;
+    let r = email_action(&mut alice, "verify", "third@example.org", &reset, PASSWORD).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    for address in ["third@example.org", ADDRESS] {
+        let r = email_action(&mut bob, "verify", address, &reset, PASSWORD).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    }
+    let page = bob.get("account/email").await;
+    assert!(page.body.contains("You have no verified email addresses."));
+    let page = alice.get("account/email").await;
+    assert!(!page.body.contains("third@example.org"));
+    let r = recovery(&mut guest, &reset_with(&reset)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+#[tokio::test]
+async fn recovery_shows_the_external_accounts_that_can_still_sign_in() {
+    use lithostroton::{ExternalIdentities, VerifiedIdentity};
+
+    let lab = lab_with_email().await;
+    lab.host.enable_external_identities();
+    let mut account = signed_in(&lab).await;
+    add_address(&lab, &mut account).await;
+    // linked by someone who knew the old password
+    let revision = lab
+        .host
+        .account_revision(&lab.alice)
+        .await
+        .unwrap()
+        .unwrap();
+    let identity = VerifiedIdentity {
+        issuer: "https://id.example.com".into(),
+        subject: "subject-of-the-intruder".into(),
+        preferred_username: None,
+        name: None,
+        verified_email: None,
+    };
+    assert!(
+        lab.host
+            .link(&lab.alice, &identity, &revision)
+            .await
+            .unwrap()
+    );
+    let mut guest = lab.browser();
+    recovery(&mut guest, &[("action", "request"), ("address", ADDRESS)]).await;
+    let code = lab.host.take_email_code(ADDRESS).unwrap().code;
+    let r = recovery(
+        &mut guest,
+        &[
+            ("action", "reset"),
+            ("code", &code),
+            ("new", "replacement password"),
+            ("new2", "replacement password"),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.contains("https://id.example.com"), "{}", r.body);
+    assert!(r.body.contains("subject-of-the-intruder"));
+    let manage = format!("{PREFIX}/login?next=account:identities");
+    assert!(r.body.contains(&manage), "{}", r.body);
+    let mut b = lab.browser();
+    let r = b.login(&manage, "alice", "replacement password").await;
+    assert_eq!(r.location(), format!("{PREFIX}/account/identities"));
+    let page = b.get(&r.location()).await;
+    assert!(page.body.contains("subject-of-the-intruder"));
 }
 
 #[tokio::test]

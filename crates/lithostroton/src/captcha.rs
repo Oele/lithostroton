@@ -1,11 +1,16 @@
 //! An optional CAPTCHA before the registration form. Only the challenge page loads the
-//! provider's widget. The proof is one-use and bound to the browser and its registration.
-use std::{fmt, sync::Arc, time::Duration};
+//! provider's widget. The proof is one-use and bound to the browser and its registration,
+//! and sends at most [`MAILS_PER_PROOF`] registration codes.
+use std::{
+    fmt,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use async_trait::async_trait;
 use axum::{body::Bytes, extract::State, response::Response};
 use http::{HeaderMap, HeaderValue, StatusCode, header};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     crypto,
@@ -59,8 +64,9 @@ impl CaptchaProvider {
     }
 }
 
-/// Server-side siteverify response. hCaptcha binds tokens to the submitted site key.
-/// Turnstile and reCAPTCHA return the hostname, and Turnstile also returns the action.
+/// Server-side siteverify response. Every provider returns the hostname the widget ran on,
+/// which must be the issuer's host; Turnstile also returns the action. hCaptcha also binds
+/// tokens to the submitted site key.
 #[derive(Deserialize)]
 pub struct CaptchaVerdict {
     pub success: bool,
@@ -153,8 +159,8 @@ impl CaptchaConfig {
             .is_some_and(|(issued, actual)| issued.eq_ignore_ascii_case(actual));
         verdict.success
             && match self.provider {
-                CaptchaProvider::Hcaptcha => true,
-                CaptchaProvider::RecaptchaV2 => hostname_matches,
+                // Our public site key on another page would otherwise relay solved checks.
+                CaptchaProvider::Hcaptcha | CaptchaProvider::RecaptchaV2 => hostname_matches,
                 CaptchaProvider::Turnstile => {
                     hostname_matches && verdict.action.as_deref() == Some("register")
                 }
@@ -180,7 +186,7 @@ impl CaptchaVerification for Siteverify {
             fields.push(("sitekey", site_key));
         }
         let failure = || crate::HostError::Failed("the CAPTCHA service is unavailable".into());
-        let reply = self
+        let mut reply = self
             .client
             .post(self.provider.widget().verify)
             .form(&fields)
@@ -189,12 +195,49 @@ impl CaptchaVerification for Siteverify {
             .map_err(|_| failure())?
             .error_for_status()
             .map_err(|_| failure())?;
-        reply.json().await.map_err(|_| failure())
+        if reply
+            .content_length()
+            .is_some_and(|len| len > MAX_VERDICT as u64)
+        {
+            return Err(failure());
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = reply.chunk().await.map_err(|_| failure())? {
+            if chunk.len() > MAX_VERDICT - body.len() {
+                return Err(failure());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&body).map_err(|_| failure())
     }
 }
 
+/// The largest siteverify response read.
+const MAX_VERDICT: usize = 64 * 1024;
+
 const KIND: &str = "registration_captcha";
 const TTL: Duration = Duration::from_secs(600);
+/// How many registration codes one solved check may send. Each further code needs another
+/// check: a copied browser cookie cannot send codes to any number of addresses.
+pub(crate) const MAILS_PER_PROOF: u32 = 3;
+
+/// A solved check of one browser, for one registration.
+#[derive(Serialize, Deserialize)]
+struct Proof {
+    /// Registration codes sent with it.
+    mails: u32,
+    /// When it expires (Unix seconds): ten minutes after the check, or when the last code it
+    /// sent expires, whichever is later, so that the code can still be used.
+    expires_at: u64,
+}
+
+fn unix(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn at(unix: u64) -> Option<SystemTime> {
+    Some(UNIX_EPOCH + Duration::from_secs(unix))
+}
 
 fn proof_key(state: &AppState, config: &CaptchaConfig, csrf: &Csrf, next: &Next) -> String {
     crypto::mac_b64(
@@ -255,12 +298,47 @@ pub(crate) async fn gate(state: &AppState, headers: &HeaderMap, next: &Next) -> 
     let csrf = Csrf::of(state, headers);
     match state
         .store
-        .get::<bool>(KIND, &proof_key(state, config, &csrf, next))
+        .get::<Proof>(KIND, &proof_key(state, config, &csrf, next))
         .await
     {
-        Ok(Some(r)) if r.value => None,
-        Ok(_) => Some(challenge(state, config, csrf, next)),
+        Ok(Some(_)) => None,
+        Ok(None) => Some(challenge(state, config, csrf, next)),
         Err(_) => Some(unavailable(state)),
+    }
+}
+
+/// Counts a registration code against the browser's proof, which then lives at least until
+/// `code_expires`. Without a proof, or once it has sent [`MAILS_PER_PROOF`] codes, the
+/// challenge again.
+pub(crate) async fn spend_mail(
+    state: &AppState,
+    headers: &HeaderMap,
+    next: &Next,
+    code_expires: SystemTime,
+) -> Option<Response> {
+    let config = state.config.registration_policy.captcha.as_ref()?;
+    let csrf = Csrf::of(state, headers);
+    let key = proof_key(state, config, &csrf, next);
+    loop {
+        let read = match state.store.get::<Proof>(KIND, &key).await {
+            Ok(Some(read)) if read.value.mails < MAILS_PER_PROOF => read,
+            Ok(_) => return Some(challenge(state, config, csrf, next)),
+            Err(_) => return Some(unavailable(state)),
+        };
+        let spent = Proof {
+            mails: read.value.mails + 1,
+            expires_at: read.value.expires_at.max(unix(code_expires)),
+        };
+        match state
+            .store
+            .replace(KIND, &key, &read.raw, &spent, at(spent.expires_at))
+            .await
+        {
+            Ok(true) => return None,
+            // another request of this browser counted first: count again
+            Ok(false) => {}
+            Err(_) => return Some(unavailable(state)),
+        }
     }
 }
 
@@ -273,11 +351,11 @@ pub(crate) async fn consume(
     let csrf = Csrf::of(state, headers);
     match state
         .store
-        .take::<bool>(KIND, &proof_key(state, config, &csrf, next))
+        .take::<Proof>(KIND, &proof_key(state, config, &csrf, next))
         .await
     {
-        Ok(Some(true)) => None,
-        Ok(_) => Some(challenge(state, config, csrf, next)),
+        Ok(Some(_)) => None,
+        Ok(None) => Some(challenge(state, config, csrf, next)),
         Err(_) => Some(unavailable(state)),
     }
 }
@@ -352,18 +430,45 @@ pub(crate) async fn submit(
     }
     let next = Next::parse(form.get("next"));
     let csrf = Csrf::of(&state, &headers);
-    if state
-        .store
-        .insert(
-            KIND,
-            &proof_key(&state, config, &csrf, &next),
-            &true,
-            expires,
-        )
+    if renew(&state, &proof_key(&state, config, &csrf, &next))
         .await
         .is_err()
     {
         return unavailable(&state);
     }
     see_other(&next.register_path(&state))
+}
+
+/// Stores a fresh proof after a solved check: it may send [`MAILS_PER_PROOF`] codes again,
+/// and keeps the expiry of the proof it replaces if that is later.
+async fn renew(state: &AppState, key: &str) -> Result<(), crate::StoreError> {
+    let expires_at = unix(state.now() + TTL);
+    loop {
+        let saved = match state.store.0.get(KIND, key).await? {
+            Some(raw) => {
+                let old = serde_json::from_slice::<Proof>(&raw).map_or(0, |p| p.expires_at);
+                let proof = Proof {
+                    mails: 0,
+                    expires_at: expires_at.max(old),
+                };
+                state
+                    .store
+                    .replace(KIND, key, &raw, &proof, at(proof.expires_at))
+                    .await?
+            }
+            None => {
+                let proof = Proof {
+                    mails: 0,
+                    expires_at,
+                };
+                state
+                    .store
+                    .insert(KIND, key, &proof, at(expires_at))
+                    .await?
+            }
+        };
+        if saved {
+            return Ok(());
+        }
+    }
 }

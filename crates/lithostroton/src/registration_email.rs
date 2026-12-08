@@ -6,7 +6,7 @@ use http::{HeaderMap, StatusCode};
 
 use crate::{
     crypto,
-    email::{EmailCode, EmailVerification, allow_mail, normalize_address},
+    email::{EmailCode, EmailVerification, MailPurpose, allow_mail, normalize_address},
     form::Params,
     host::HostError,
     http_util::{Csrf, Peer, check_form},
@@ -123,7 +123,7 @@ pub(crate) async fn send(
         }
         Err(_) => return unavailable(&state),
     };
-    if !allow_mail(&state, &peer, &address) {
+    if !allow_mail(&state, &peer, &address, MailPurpose::Registration) {
         return pages::error(
             &state,
             StatusCode::TOO_MANY_REQUESTS,
@@ -131,8 +131,12 @@ pub(crate) async fn send(
             "Wait a few minutes before requesting another registration code.",
         );
     }
-    let csrf = Csrf::of(&state, &headers);
     let code = EmailCode::new(&state, "register");
+    // A solved check sends only a few codes, and lives as long as the last of them.
+    if let Some(r) = crate::captcha::spend_mail(&state, &headers, &next, code.expires_at).await {
+        return r;
+    }
+    let csrf = Csrf::of(&state, &headers);
     if save(&state, &csrf, &address, &code).await.is_err()
         || mail
             .enqueue_verification(&address, EmailVerification::Registration, &code)

@@ -59,6 +59,23 @@ pub trait ExternalIdentities: Send + Sync {
 const KIND: &str = "upstream_oidc";
 const MAX_TIME: Duration = Duration::from_secs(600);
 
+/// A random value for each sign-in or link, bound into it, that only the browser that started
+/// it holds. The `__Secure-` CSRF cookie alone does not do: a sibling subdomain can set it
+/// (cookie tossing) to the value of an attacker's own browser, and the callback is a
+/// cross-site navigation. Only this host can set a `__Host-` cookie.
+const FLOW_COOKIE: &str = "__Host-lithostroton-oidc";
+
+/// A `Set-Cookie` for [`FLOW_COOKIE`]: a `__Host-` cookie is `Secure`, for `Path=/` and has no
+/// `Domain`. `SameSite=Lax`: the provider's redirect back to the callback is a top-level
+/// navigation from another site.
+fn flow_cookie(value: &str, max_age: u64) -> HeaderValue {
+    // the value is ours: base64url
+    HeaderValue::from_str(&format!(
+        "{FLOW_COOKIE}={value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={max_age}"
+    ))
+    .unwrap_or_else(|_| HeaderValue::from_static(""))
+}
+
 #[derive(Serialize, Deserialize)]
 enum Intent {
     Login {
@@ -236,19 +253,31 @@ fn provider<'a>(state: &'a AppState, id: &str) -> Option<&'a OidcProvider> {
     state.config.oidc_providers.iter().find(|p| p.id == id)
 }
 
+/// The browser's cookies that a flow is bound to: the CSRF cookie and the flow cookie.
+struct Browser {
+    csrf: String,
+    flow: String,
+}
+
 // RFC 9700 browser binding, with independent HMAC inputs for the store key, PKCE
 // verifier and OIDC nonce. The store contains none of those browser credentials.
-fn binding(state: &AppState, purpose: &[u8], id: &str, browser: &str, request: &str) -> String {
+fn binding(state: &AppState, purpose: &[u8], id: &str, browser: &Browser, request: &str) -> String {
     crypto::mac_b64(
         &state.key,
         &[
             KIND.as_bytes(),
             purpose,
             id.as_bytes(),
-            browser.as_bytes(),
+            browser.csrf.as_bytes(),
+            browser.flow.as_bytes(),
             request.as_bytes(),
         ],
     )
+}
+
+/// A cookie of ours: 43 characters of base64url.
+fn our_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    cookie(headers, name).filter(|s| s.len() == 43 && is_ref(s))
 }
 
 /// POST /oidc/{provider}/start
@@ -302,8 +331,12 @@ pub(crate) async fn start(
             "Wait a minute and try again.",
         );
     }
-    let Some(browser) = cookie(&headers, CSRF_COOKIE).filter(|s| s.len() == 43 && is_ref(s)) else {
+    let Some(csrf) = our_cookie(&headers, CSRF_COOKIE) else {
         return bad_form(&state);
+    };
+    let browser = Browser {
+        csrf,
+        flow: crypto::random_secret(),
     };
     let request = crypto::random_secret();
     let derive = |purpose: &[u8]| binding(&state, purpose, &id, &browser, &request);
@@ -336,22 +369,38 @@ pub(crate) async fn start(
             &derive(b"nonce"),
             &derive(b"pkce"),
             force_login,
+            pending.started,
         )
         .await
     {
         Ok(url) => url,
         Err(_) => return unavailable(&state),
     };
-    let expires = pending.started + MAX_TIME.min(state.config.lifetimes.authorization_request);
+    let lifetime = MAX_TIME.min(state.config.lifetimes.authorization_request);
     match state
         .store
-        .insert(KIND, &derive(b"store"), &pending, Some(expires))
+        .insert(
+            KIND,
+            &derive(b"store"),
+            &pending,
+            Some(pending.started + lifetime),
+        )
         .await
     {
-        Ok(true) => see_other(url.as_str()),
+        Ok(true) => {
+            let mut r = see_other(url.as_str());
+            r.headers_mut().append(
+                header::SET_COOKIE,
+                flow_cookie(&browser.flow, lifetime.as_secs()),
+            );
+            r
+        }
         _ => unavailable(&state),
     }
 }
+
+const EXPIRED: &str =
+    "This sign-in request has expired or is invalid. Start again from the sign-in page.";
 
 fn callback_error(status: StatusCode, text: &'static str) -> Response {
     // The callback URL may contain a code: an error response fetches no stylesheet.
@@ -366,58 +415,74 @@ pub(crate) async fn callback(
     RawQuery(query): RawQuery,
 ) -> Response {
     let mut response = complete(&state, &id, &headers, query.as_deref().unwrap_or("")).await;
-    response.headers_mut().insert(
+    let h = response.headers_mut();
+    h.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+    // a flow is completed once, or not at all
+    if cookie(&headers, FLOW_COOKIE).is_some() {
+        h.append(header::SET_COOKIE, flow_cookie("", 0));
+    }
     response
 }
 
 async fn complete(state: &AppState, id: &str, headers: &HeaderMap, query: &str) -> Response {
-    let invalid = || {
-        callback_error(
-            StatusCode::BAD_REQUEST,
-            "This sign-in request has expired or is invalid. Start again from the sign-in page.",
-        )
+    let (Some(host), Some(provider)) = (state.host.external_identities(), provider(state, id))
+    else {
+        return callback_error(StatusCode::BAD_REQUEST, EXPIRED);
     };
-    let failed = || {
+    // the provider's ID is the operator's; the reasons are ours
+    let invalid = |reason: &'static str| {
+        tracing::warn!(provider = %id, reason, "external sign-in refused");
+        callback_error(StatusCode::BAD_REQUEST, EXPIRED)
+    };
+    let failed = |reason: &'static str| {
+        tracing::warn!(provider = %id, reason, "external sign-in failed");
         callback_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "Sign-in is temporarily unavailable.",
         )
     };
-    let (Some(host), Some(provider)) = (state.host.external_identities(), provider(state, id))
-    else {
-        return invalid();
-    };
     if query.len() > 8192 {
-        return invalid();
+        return invalid("query too long");
     }
     let Ok(params) = Params::parse(query.as_bytes()) else {
-        return invalid();
+        return invalid("malformed query");
     };
     let Some(request) = params.get("state").filter(|s| s.len() == 43 && is_ref(s)) else {
-        return invalid();
+        return invalid("no state");
     };
-    let Some(browser) = cookie(headers, CSRF_COOKIE).filter(|s| s.len() == 43 && is_ref(s)) else {
-        return invalid();
+    let (Some(csrf), Some(flow)) = (
+        our_cookie(headers, CSRF_COOKIE),
+        our_cookie(headers, FLOW_COOKIE),
+    ) else {
+        return invalid("browser cookies missing");
     };
+    let browser = Browser { csrf, flow };
     let derive = |purpose: &[u8]| binding(state, purpose, id, &browser, request);
     let pending = match state.store.take::<Pending>(KIND, &derive(b"store")).await {
         Ok(Some(p)) => p,
-        Ok(None) => return invalid(),
-        Err(_) => return failed(),
+        Ok(None) => return invalid("no such flow for this browser"),
+        Err(_) => return failed("store error"),
     };
-    if pending.issuer != provider.issuer
-        || params.get("iss").is_some_and(|iss| iss != pending.issuer)
-        || params.get("error").is_some()
-    {
-        return invalid();
+    if let Some(error) = params.get("error") {
+        // an error code is ASCII without spaces (RFC 6749 section 4.1.2.1)
+        let error = if is_ref(error) { error } else { "malformed" };
+        tracing::warn!(provider = %id, error, "the identity provider returned an error");
+        return callback_error(StatusCode::BAD_REQUEST, EXPIRED);
+    }
+    if pending.issuer != provider.issuer {
+        return invalid("provider's issuer changed");
+    }
+    if params.get("iss").is_some_and(|iss| iss != pending.issuer) {
+        return invalid("iss parameter mismatch");
     }
     let Some(code) = params.get("code") else {
-        return invalid();
+        return invalid("no code");
     };
     let callback = state.url(&format!("oidc/{id}/callback"));
+    // the provider logs why an exchange or ID token failed
     let identity = match provider
         .exchange(
             &callback,
@@ -425,11 +490,13 @@ async fn complete(state: &AppState, id: &str, headers: &HeaderMap, query: &str) 
             &derive(b"nonce"),
             &derive(b"pkce"),
             pending.force_login.then_some(pending.started),
+            state.now(),
         )
         .await
     {
         Ok(identity) if identity.issuer == pending.issuer => identity,
-        _ => return invalid(),
+        Ok(_) => return invalid("ID token issuer mismatch"),
+        Err(_) => return callback_error(StatusCode::BAD_REQUEST, EXPIRED),
     };
     match pending.intent {
         Intent::Link {
@@ -438,46 +505,59 @@ async fn complete(state: &AppState, id: &str, headers: &HeaderMap, query: &str) 
             revision,
         } => {
             let Some(session_id) = cookie(headers, SESSION_COOKIE) else {
-                return invalid();
+                return invalid("link without a browser session");
             };
             if !crypto::ct_eq(
                 crypto::secret_key(&session_id).as_bytes(),
                 session_key.as_bytes(),
             ) || !state.config.account_management
             {
-                return invalid();
+                return invalid("link from another browser session");
             }
             match session::current(state, headers).await {
                 Ok(Some(c)) if c.user.user_id == user_id => {}
-                Ok(_) => return invalid(),
-                Err(_) => return failed(),
+                Ok(_) => return invalid("link for a user no longer signed in"),
+                Err(_) => return failed("session error"),
             }
             match host.link(&user_id, &identity, &revision).await {
-                Ok(true) => see_other(&state.path("account/identities")),
-                Ok(false) => callback_error(
-                    StatusCode::CONFLICT,
-                    "This identity could not be linked to your account.",
-                ),
-                Err(_) => failed(),
+                Ok(true) => {
+                    tracing::info!(user_id, provider = %id, "external identity linked");
+                    see_other(&state.path("account/identities"))
+                }
+                Ok(false) => {
+                    tracing::warn!(
+                        user_id,
+                        provider = %id,
+                        reason = "credentials changed or identity linked to another account",
+                        "external identity not linked"
+                    );
+                    callback_error(
+                        StatusCode::CONFLICT,
+                        "This identity could not be linked to your account.",
+                    )
+                }
+                Err(_) => failed("homeserver error"),
             }
         }
         Intent::Login { next } => {
             let user = match host.lookup(&identity.issuer, &identity.subject).await {
                 Ok(Some(user)) => user,
                 Ok(None) => {
+                    tracing::info!(provider = %id, "sign-in with an identity that is not linked");
                     return callback_error(
                         StatusCode::FORBIDDEN,
                         "This identity is not linked to an active account. Sign in with your password to link it.",
                     );
                 }
-                Err(_) => return failed(),
+                Err(_) => return failed("homeserver error"),
             };
             let next = Next::parse(Some(&next));
             let authenticated_for = next.authorization_request().filter(|_| pending.force_login);
             let cookie = match session::start(state, &user.user_id, authenticated_for).await {
                 Ok(c) => c,
-                Err(_) => return failed(),
+                Err(_) => return failed("session error"),
             };
+            tracing::info!(user_id = %user.user_id, provider = %id, "signed in with an external identity");
             let mut r = see_other(&next.path(state));
             r.headers_mut().append(header::SET_COOKIE, cookie);
             r

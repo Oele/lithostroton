@@ -54,14 +54,18 @@ impl Page {
     }
 
     pub fn render(self, state: &AppState) -> Response {
+        // A page that answers with an error says so first in its title, which a screen reader
+        // reads when the page loads.
+        let failed = self.status.is_client_error() || self.status.is_server_error();
         let html = format!(
             "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
              <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
              <meta name=\"referrer\" content=\"{referrer}\">\n\
-             <title>{title} · {server}</title>\n\
+             <title>{error}{title} · {server}</title>\n\
              <link rel=\"stylesheet\" href=\"{css}\">\n</head>\n<body>\n\
              <header><p class=\"server\">{server}</p></header>\n\
              <main>\n<h1>{title}</h1>\n{body}\n</main>\n</body>\n</html>\n",
+            error = if failed { "Error: " } else { "" },
             title = esc(&self.title),
             server = esc(&state.config.server_name),
             css = esc(&state.path("assets/style.css")),
@@ -101,11 +105,78 @@ pub(crate) fn hidden(name: &str, value: &str) -> String {
     )
 }
 
+/// The ID of the alert paragraph, which the fields it is about point at.
+const ALERT_ID: &str = "error";
+
 /// An alert paragraph, if there is something to say.
 pub(crate) fn alert(message: Option<&str>) -> String {
     message
-        .map(|m| format!("<p class=\"alert\" role=\"alert\">{}</p>\n", esc(m)))
+        .map(|m| {
+            format!(
+                "<p class=\"alert\" role=\"alert\" id=\"{ALERT_ID}\">{}</p>\n",
+                esc(m)
+            )
+        })
         .unwrap_or_default()
+}
+
+/// What was wrong with a form the user sent, shown above the form again: the message, and the
+/// IDs of the fields it is about (none when it is about the whole form, such as an expired
+/// form or a rate limit).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FormError<'a> {
+    pub message: &'a str,
+    pub fields: &'a [&'a str],
+}
+
+impl<'a> FormError<'a> {
+    /// An error about the whole form.
+    pub fn form(message: &'a str) -> FormError<'a> {
+        FormError {
+            message,
+            fields: &[],
+        }
+    }
+
+    /// An error about these fields.
+    pub fn about(fields: &'a [&'a str], message: &'a str) -> FormError<'a> {
+        FormError { message, fields }
+    }
+}
+
+/// The alert paragraph of a form's error, if there is one.
+pub(crate) fn form_alert(error: Option<FormError>) -> String {
+    alert(error.map(|e| e.message))
+}
+
+/// The attributes that tie the field with ID `id` to its help text (the ID `help`) and to the
+/// form's error, so that a screen reader reads them with the field: an error about the field
+/// describes it and marks it invalid, and an error about the whole form describes the field the
+/// page focuses. `focus` says whether the page focuses this field when it loads; after an
+/// error about fields, the first of them is focused instead.
+pub(crate) fn field(error: Option<FormError>, id: &str, help: Option<&str>, focus: bool) -> String {
+    let about = error.is_some_and(|e| e.fields.contains(&id));
+    let whole_form = error.is_some_and(|e| e.fields.is_empty());
+    let described: Vec<&str> = (about || (whole_form && focus))
+        .then_some(ALERT_ID)
+        .into_iter()
+        .chain(help)
+        .collect();
+    let mut attrs = String::new();
+    if !described.is_empty() {
+        attrs.push_str(&format!(" aria-describedby=\"{}\"", described.join(" ")));
+    }
+    if about {
+        attrs.push_str(" aria-invalid=\"true\"");
+    }
+    let autofocus = match error {
+        Some(e) if !e.fields.is_empty() => e.fields.first() == Some(&id),
+        _ => focus,
+    };
+    if autofocus {
+        attrs.push_str(" autofocus");
+    }
+    attrs
 }
 
 /// What the user is told about a client: what it says of itself, marked as unverified.
@@ -200,12 +271,14 @@ html { font-size: 100%; }
 body {
   margin: 0; background: var(--bg); color: var(--fg);
   font: 1rem/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  overflow-wrap: anywhere;
 }
 header { border-bottom: 1px solid var(--line); padding: 0.75rem 1rem; }
 header .server { margin: 0; color: var(--muted); font-weight: 600; }
 main { max-width: 34rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
 h1 { font-size: 1.6rem; line-height: 1.25; margin: 0.5rem 0 1rem; }
 h2 { font-size: 1.2rem; margin: 0 0 0.5rem; }
+form + h2 { margin-top: 2rem; }
 a { color: var(--accent); }
 .uri { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; word-break: break-all; }
 .client, .card {
@@ -218,10 +291,11 @@ dd { margin: 0 0 0.5rem; }
 .note { color: var(--muted); font-size: 0.9rem; margin: 0.5rem 0 0; }
 .alert { color: var(--alert); font-weight: 600; }
 label { display: block; font-weight: 600; margin: 1rem 0 0.25rem; }
-input[type=text], input[type=password] {
+input[type=text], input[type=password], input[type=email], select {
   width: 100%; font: inherit; padding: 0.6rem 0.7rem;
   border: 1px solid var(--muted); border-radius: 0.35rem; background: var(--bg); color: var(--fg);
 }
+input[aria-invalid=true] { border-color: var(--alert); }
 .code { font-family: ui-monospace, monospace; font-size: 1.5rem; letter-spacing: 0.15em; }
 .actions { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 1.5rem; }
 .actions form { margin: 0; }

@@ -11,7 +11,7 @@ use crate::{
     host::HostError,
     http_util::{Csrf, Peer, check_form},
     login::{Next, bad_form, unavailable},
-    pages::{self, Page, esc, hidden},
+    pages::{self, FormError, Page, esc, field, hidden},
     state::AppState,
     store::StoreError,
 };
@@ -33,22 +33,36 @@ pub(crate) fn fields(state: &AppState, csrf: &Csrf, next: &Next) -> String {
     format!(
         "<h2>Verify your email address</h2>\n\
         <form method=\"post\" action=\"{}\">{}{}\n\
-        <label>Email address<input type=\"email\" name=\"email\" autocomplete=\"email\" required></label>\n\
-        <button type=\"submit\">Send registration code</button></form>\n",
+        <label for=\"send-email\">Email address</label>\n\
+        <input type=\"email\" id=\"send-email\" name=\"email\" autocomplete=\"email\" required>\n\
+        <div class=\"actions\"><button type=\"submit\">Send registration code</button></div></form>\n",
         esc(&state.path("register/email")),
         hidden("csrf", &csrf.token(state, "register_email")),
         hidden("next", &next.encode())
     )
 }
 
-/// Fields belonging to the account creation form.
-pub(crate) fn inputs(state: &AppState) -> String {
+/// Fields belonging to the account creation form: the address, as the user sent it before if
+/// the form comes back with an error, and the code, which is not sent back.
+pub(crate) fn inputs(state: &AppState, error: Option<FormError>, address: Option<&str>) -> String {
     if !state.config.registration_policy.requires_email() {
         return String::new();
     }
-    "<label>Verified email address<input type=\"email\" name=\"email\" autocomplete=\"email\" required></label>\n\
-     <label>Registration code from email<input name=\"email_code\" autocomplete=\"one-time-code\" required></label>\n".to_owned()
+    format!(
+        "<label for=\"email\">Verified email address</label>\n\
+         <input type=\"email\" id=\"email\" name=\"email\" value=\"{}\" autocomplete=\"email\" \
+         required{}>\n\
+         <label for=\"email-code\">Registration code from email</label>\n\
+         <input type=\"text\" id=\"email-code\" name=\"email_code\" autocomplete=\"one-time-code\" \
+         autocapitalize=\"none\" spellcheck=\"false\" required{}>\n",
+        esc(address.unwrap_or("")),
+        field(error, "email", None, false),
+        field(error, "email-code", None, false),
+    )
 }
+
+/// The IDs of the fields of the registration form that an email refusal is about.
+pub(crate) const FIELDS: &[&str] = &["email", "email-code"];
 
 fn eligible_address(state: &AppState, form: &Params) -> Result<String, HostError> {
     let address = form

@@ -109,11 +109,6 @@ pub(crate) fn provider_forms(state: &AppState, csrf: &Csrf, next: &Next, link: b
     } else {
         ("oidc_login", "login", "Sign in with")
     };
-    let password = if link {
-        "<label>Current Matrix password<input type=\"password\" name=\"current\" autocomplete=\"current-password\" required></label>"
-    } else {
-        ""
-    };
     let token = hidden("csrf", &csrf.token(state, purpose));
     let fields = format!(
         "{}{}",
@@ -125,14 +120,35 @@ pub(crate) fn provider_forms(state: &AppState, csrf: &Csrf, next: &Next, link: b
         .oidc_providers
         .iter()
         .map(|p| {
-            format!(
-                "<form method=\"post\" action=\"{}\">{token}{fields}{password}\n\
-                 <button type=\"submit\">{button} {}</button></form>\n",
-                esc(&state.path(&format!("oidc/{}/start", p.id))),
+            let button = format!(
+                "<button type=\"submit\">{button} {}</button>",
                 esc(&p.label)
+            );
+            // below a password field, the button keeps the distance of the other forms' buttons
+            let (password, button) = if link {
+                (
+                    password_field(&format!("link-{}", p.id)),
+                    format!("<div class=\"actions\">{button}</div>"),
+                )
+            } else {
+                (String::new(), button)
+            };
+            format!(
+                "<form method=\"post\" action=\"{}\">{token}{fields}{password}{button}</form>\n",
+                esc(&state.path(&format!("oidc/{}/start", p.id))),
             )
         })
         .collect()
+}
+
+/// The Matrix password field of a form, with an ID of its own: `<form>-current`.
+fn password_field(form: &str) -> String {
+    let id = esc(&format!("{form}-current"));
+    format!(
+        "<label for=\"{id}\">Current Matrix password</label>\n\
+         <input type=\"password\" id=\"{id}\" name=\"current\" autocomplete=\"current-password\" \
+         required>\n"
+    )
 }
 
 fn missing(state: &AppState) -> Response {
@@ -186,7 +202,7 @@ pub(crate) async fn identities(State(state): State<AppState>, headers: HeaderMap
     if links.is_empty() {
         body.push_str("<p>You have no linked external accounts.</p>\n");
     }
-    for (issuer, subject) in links {
+    for (n, (issuer, subject)) in links.into_iter().enumerate() {
         let label = state
             .config
             .oidc_providers
@@ -195,11 +211,10 @@ pub(crate) async fn identities(State(state): State<AppState>, headers: HeaderMap
             .map(|p| p.label.as_str())
             .unwrap_or(&issuer);
         body.push_str(&format!("<form method=\"post\" action=\"{}\"><p>{} &middot; {}</p>\n\
-            {}{}{}{}<label>Current Matrix password<input type=\"password\" name=\"current\" autocomplete=\"current-password\" required></label>\n\
-            <button type=\"submit\">Disconnect this account</button></form>\n",
+            {}{}{}{}{}<div class=\"actions\"><button type=\"submit\">Disconnect this account</button></div></form>\n",
             esc(&state.path("account/identities")), esc(label), esc(&subject),
             hidden("csrf", &csrf.token(&state, "oidc_unlink")), hidden("action","unlink"),
-            hidden("issuer",&issuer), hidden("subject",&subject)));
+            hidden("issuer",&issuer), hidden("subject",&subject), password_field(&format!("unlink-{n}"))));
     }
     body.push_str(&provider_forms(
         &state,

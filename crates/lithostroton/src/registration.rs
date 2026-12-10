@@ -8,8 +8,12 @@ use crate::{
     CaptchaConfig, ConfigError,
     config::is_loopback,
     email::normalize_address,
-    pages::{esc, hidden},
+    pages::{FormError, esc, field, hidden},
 };
+
+/// What [`RegistrationPolicy::check_registration`] refuses: the IDs of the fields of the
+/// registration form it is about, and what to tell the user.
+pub(crate) type Refusal = (&'static [&'static str], String);
 
 /// The homeserver's terms. Assign a new version when the text changes.
 #[derive(Clone, Debug)]
@@ -134,21 +138,26 @@ impl RegistrationPolicy {
         Ok(())
     }
 
-    pub(crate) fn fields(&self) -> String {
+    pub(crate) fn fields(&self, error: Option<FormError>) -> String {
         let mut html = String::new();
         if self.require_token {
-            html.push_str(
+            html.push_str(&format!(
                 "<label for=\"registration-token\">Invitation code</label>\n\
                 <input type=\"password\" id=\"registration-token\" name=\"registration_token\" \
-                autocomplete=\"off\" required>\n",
-            );
+                autocomplete=\"off\" required{}>\n",
+                field(error, "registration-token", None, false)
+            ));
         }
         if let Some(terms) = &self.terms {
             html.push_str(&format!(
-                "{}<p class=\"check\"><label><input type=\"checkbox\" name=\"accept_terms\" value=\"yes\" required> \
+                "{}<p class=\"check\"><label><input type=\"checkbox\" id=\"accept-terms\" \
+                 name=\"accept_terms\" value=\"yes\" required{}> \
                  I accept the <a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">server terms of service</a> \
                  (version {}).</label></p>\n",
-                hidden("terms_version", &terms.version), esc(terms.url.as_str()), esc(&terms.version)
+                hidden("terms_version", &terms.version),
+                field(error, "accept-terms", None, false),
+                esc(terms.url.as_str()),
+                esc(&terms.version)
             ));
         }
         html
@@ -159,24 +168,35 @@ impl RegistrationPolicy {
         localpart: &str,
         password: &str,
         form: &'a crate::form::Params,
-    ) -> Result<RegistrationEvidence<'a>, String> {
+    ) -> Result<RegistrationEvidence<'a>, Refusal> {
         if !self.username_allowed(localpart) {
-            return Err("This username cannot be registered here.".into());
+            return Err((
+                &["username"],
+                "This username cannot be registered here.".into(),
+            ));
         }
         if let Some(message) = self.password_error(password) {
-            return Err(message);
+            return Err((&["password", "password2"], message));
         }
         if let Some(terms) = &self.terms
             && (form.get("accept_terms") != Some("yes")
                 || form.get("terms_version") != Some(terms.version.as_str()))
         {
-            return Err("Read and accept the current server terms of service.".into());
+            return Err((
+                &["accept-terms"],
+                "Read and accept the current server terms of service.".into(),
+            ));
         }
         let token = if self.require_token {
             Some(
                 form.get("registration_token")
                     .filter(|s| !s.is_empty() && s.len() <= 1024)
-                    .ok_or("Enter a valid invitation code.")?,
+                    .ok_or_else(|| -> Refusal {
+                        (
+                            &["registration-token"],
+                            "Enter a valid invitation code.".into(),
+                        )
+                    })?,
             )
         } else {
             None

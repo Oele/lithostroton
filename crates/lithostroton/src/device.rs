@@ -22,7 +22,7 @@ use crate::{
     host::Tokens,
     http_util::{Csrf, Peer, check_form, see_other},
     login::{Next, bad_form, host_failed, unavailable},
-    pages::{self, Page, alert, esc, hidden},
+    pages::{self, FormError, Page, esc, field, form_alert, hidden},
     scope, session,
     state::{AppState, Poll},
     token::{authenticate_client, start_session},
@@ -340,15 +340,17 @@ pub(crate) struct LinkQuery {
     code: Option<String>,
 }
 
-fn code_entry_page(state: &AppState, typed: Option<&str>, error: Option<&str>) -> Page {
+fn code_entry_page(state: &AppState, typed: Option<&str>, error: Option<FormError>) -> Page {
     let body = format!(
         "<p>Enter the code your other device shows.</p>\n{alert}\
          <form method=\"get\" action=\"{action}\">\n\
          <label for=\"code\">Code</label>\n\
          <input type=\"text\" id=\"code\" name=\"code\" class=\"code\" value=\"{typed}\" \
-         autocomplete=\"one-time-code\" autocapitalize=\"characters\" spellcheck=\"false\" required autofocus>\n\
+         autocomplete=\"one-time-code\" autocapitalize=\"characters\" spellcheck=\"false\" \
+         required{code_attrs}>\n\
          <div class=\"actions\"><button type=\"submit\">Continue</button></div>\n</form>\n",
-        alert = alert(error),
+        alert = form_alert(error),
+        code_attrs = field(error, "code", None, true),
         action = esc(&state.path("link")),
         typed = esc(typed.unwrap_or("")),
     );
@@ -379,7 +381,9 @@ pub(crate) async fn link_form(
         return code_entry_page(
             &state,
             Some(&typed),
-            Some("Too many codes tried. Wait a minute and try again."),
+            Some(FormError::form(
+                "Too many codes tried. Wait a minute and try again.",
+            )),
         )
         .status(StatusCode::TOO_MANY_REQUESTS)
         .render(&state);
@@ -389,7 +393,10 @@ pub(crate) async fn link_form(
         code_entry_page(
             &state,
             Some(&typed),
-            Some("This code is not valid, or it has expired. Check the code on your device."),
+            Some(FormError::about(
+                &["code"],
+                "This code is not valid, or it has expired. Check the code on your device.",
+            )),
         )
         .status(StatusCode::NOT_FOUND)
         .render(&state)

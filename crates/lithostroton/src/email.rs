@@ -232,8 +232,21 @@ pub(crate) async fn address_form(State(state): State<AppState>, headers: HeaderM
     let csrf = Csrf::of(&state, &headers);
     let path = esc(&state.path("account/email"));
     let token = hidden("csrf", &csrf.token(&state, "account_email"));
-    let password = "<label>Current password<input type=\"password\" name=\"current\" autocomplete=\"current-password\" required></label>";
-    let address = "<label>Email address<input type=\"email\" name=\"address\" autocomplete=\"email\" required></label>";
+    // the fields of each form have IDs of their own: `<form>-current`, `<form>-address`
+    let password = |form: &str| {
+        format!(
+            "<label for=\"{form}-current\">Current password</label>\n\
+             <input type=\"password\" id=\"{form}-current\" name=\"current\" \
+             autocomplete=\"current-password\" required>\n"
+        )
+    };
+    let address = |form: &str| {
+        format!(
+            "<label for=\"{form}-address\">Email address</label>\n\
+             <input type=\"email\" id=\"{form}-address\" name=\"address\" autocomplete=\"email\" \
+             required>\n"
+        )
+    };
     let remove = if addresses.is_empty() {
         "<p>You have no verified email addresses.</p>".to_owned()
     } else {
@@ -243,20 +256,29 @@ pub(crate) async fn address_form(State(state): State<AppState>, headers: HeaderM
             .collect();
         format!(
             "<form method=\"post\" action=\"{path}\">{token}{}\n\
-            <label>Verified email addresses<select name=\"address\" required>{options}</select></label>\n\
-            {password}<button type=\"submit\">Remove selected address</button></form>",
-            hidden("action", "remove")
+            <label for=\"remove-address\">Verified email addresses</label>\n\
+            <select id=\"remove-address\" name=\"address\" required>{options}</select>\n\
+            {}<div class=\"actions\"><button type=\"submit\">Remove selected address</button></div></form>",
+            hidden("action", "remove"),
+            password("remove"),
         )
     };
     let body = format!(
-        "{remove}\n<h2>Add an address</h2><p>A verified address lets you sign in and recover your account.</p>\n\
-         <form method=\"post\" action=\"{path}\">{token}{send}{address}{password}\n\
-         <button type=\"submit\">Send verification code</button></form>\n\
-         <h2>Verify an address</h2><form method=\"post\" action=\"{path}\">{token}{verify}{address}\n\
-         <label>Verification code<input name=\"code\" autocomplete=\"one-time-code\" required></label>\n\
-         {password}<button type=\"submit\">Verify email address</button></form>",
+        "<h2>Your addresses</h2>\n{remove}\n\
+         <h2>Add an address</h2><p>A verified address lets you sign in and recover your account.</p>\n\
+         <form method=\"post\" action=\"{path}\">{token}{send}{send_address}{send_password}\
+         <div class=\"actions\"><button type=\"submit\">Send verification code</button></div></form>\n\
+         <h2>Verify an address</h2><form method=\"post\" action=\"{path}\">{token}{verify}{verify_address}\
+         <label for=\"verify-code\">Verification code</label>\n\
+         <input type=\"text\" id=\"verify-code\" name=\"code\" autocomplete=\"one-time-code\" \
+         autocapitalize=\"none\" spellcheck=\"false\" required>\n\
+         {verify_password}<div class=\"actions\"><button type=\"submit\">Verify email address</button></div></form>",
         send = hidden("action", "send"),
+        send_address = address("send"),
+        send_password = password("send"),
         verify = hidden("action", "verify"),
+        verify_address = address("verify"),
+        verify_password = password("verify"),
     );
     account::page(&state, &csrf, &current, "Email addresses", body).render(&state)
 }
@@ -343,18 +365,25 @@ pub(crate) async fn address_submit(
     }
 }
 
-fn recovery_page(state: &AppState, headers: &HeaderMap, message: &str) -> Response {
+/// The recovery forms, below `message`; `sent` says that it tells of a code sent.
+fn recovery_page(state: &AppState, headers: &HeaderMap, message: &str, sent: bool) -> Response {
     let csrf = Csrf::of(state, headers);
     let body = format!(
-        "<p>{message}</p><form method=\"post\" action=\"{path}\">{token}{request}\n\
-         <label>Verified email address<input type=\"email\" name=\"address\" autocomplete=\"email\" required></label>\n\
-         <button type=\"submit\">Send recovery code</button></form>\n\
+        "<p{role}>{message}</p><form method=\"post\" action=\"{path}\">{token}{request}\n\
+         <label for=\"recover-address\">Verified email address</label>\n\
+         <input type=\"email\" id=\"recover-address\" name=\"address\" autocomplete=\"email\" required>\n\
+         <div class=\"actions\"><button type=\"submit\">Send recovery code</button></div></form>\n\
          <h2>Use a recovery code</h2><form method=\"post\" action=\"{path}\">{token}{reset}\n\
-         <label>Recovery code<input name=\"code\" autocomplete=\"one-time-code\" required></label>\n\
-         <label>New password<input type=\"password\" name=\"new\" autocomplete=\"new-password\" required></label>\n\
-         <label>Repeat new password<input type=\"password\" name=\"new2\" autocomplete=\"new-password\" required></label>\n\
+         <label for=\"recover-code\">Recovery code</label>\n\
+         <input type=\"text\" id=\"recover-code\" name=\"code\" autocomplete=\"one-time-code\" \
+         autocapitalize=\"none\" spellcheck=\"false\" required>\n\
+         <label for=\"recover-new\">New password</label>\n\
+         <input type=\"password\" id=\"recover-new\" name=\"new\" autocomplete=\"new-password\" required>\n\
+         <label for=\"recover-new2\">Repeat new password</label>\n\
+         <input type=\"password\" id=\"recover-new2\" name=\"new2\" autocomplete=\"new-password\" required>\n\
          <p>Resetting your password signs out your browsers and devices. A device without a key backup can lose access to older encrypted messages.</p>\n\
-         <button type=\"submit\">Reset password and sign out devices</button></form>",
+         <div class=\"actions\"><button type=\"submit\">Reset password and sign out devices</button></div></form>",
+        role = if sent { " role=\"status\"" } else { "" },
         path = esc(&state.path("recover")),
         token = hidden("csrf", &csrf.token(state, "recover")),
         request = hidden("action", "request"),
@@ -374,6 +403,7 @@ pub(crate) async fn recover_form(State(state): State<AppState>, headers: HeaderM
         &state,
         &headers,
         "Enter an email address you verified on your account.",
+        false,
     )
 }
 
@@ -410,6 +440,7 @@ pub(crate) async fn recover_submit(
                 &state,
                 &headers,
                 "If this address can recover an account, check its inbox for a recovery code.",
+                true,
             )
         }
         Some("reset") => {

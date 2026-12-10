@@ -22,7 +22,7 @@ use crate::{
     host::{AccountDeactivation, Device, HostError},
     http_util::{Csrf, MONTHS, Peer, SESSION_COOKIE, check_form, civil, see_other, set_cookie},
     login::{AccountPage, Next, bad_form, host_failed, is_device_ref, unavailable, username_key},
-    pages::{self, Page, alert, esc, hidden},
+    pages::{self, FormError, Page, esc, field, form_alert, hidden},
     session::{self, Current},
     state::AppState,
 };
@@ -36,6 +36,9 @@ pub(crate) const ACTIONS: [&str; 5] = [
     "org.matrix.cross_signing_reset",
 ];
 pub(crate) const DEACTIVATE: &str = "org.matrix.account_deactivate";
+
+/// The display name field of the profile form, for the errors about it.
+const DISPLAY_NAME: &[&str] = &["displayname"];
 
 /// The longest display name accepted, in characters.
 const MAX_DISPLAY_NAME: usize = 256;
@@ -186,7 +189,7 @@ fn profile_page(
     state: &AppState,
     csrf: &Csrf,
     current: &Current,
-    error: Option<&str>,
+    error: Option<FormError>,
     saved: bool,
 ) -> Page {
     let action = esc(&account_path(state, AccountPage::Profile));
@@ -194,11 +197,12 @@ fn profile_page(
         "{alert}{saved}<form method=\"post\" action=\"{action}\">{csrf}\
          <label for=\"displayname\">Display name</label>\n\
          <input type=\"text\" id=\"displayname\" name=\"displayname\" value=\"{name}\" \
-         maxlength=\"{MAX_DISPLAY_NAME}\" autocomplete=\"nickname\">\n\
-         <p class=\"note\">Others see this name beside your messages. Leave it empty to show \
-         your Matrix ID instead.</p>\n\
+         maxlength=\"{MAX_DISPLAY_NAME}\" autocomplete=\"nickname\"{name_attrs}>\n\
+         <p class=\"note\" id=\"displayname-help\">Others see this name beside your messages. \
+         Leave it empty to show your Matrix ID instead.</p>\n\
          <div class=\"actions\"><button type=\"submit\">Save</button></div></form>\n",
-        alert = alert(error),
+        alert = form_alert(error),
+        name_attrs = field(error, "displayname", Some("displayname-help"), false),
         saved = if saved {
             "<p role=\"status\">Saved.</p>\n"
         } else {
@@ -248,7 +252,10 @@ pub(crate) async fn profile_submit(
             &state,
             &csrf,
             &current,
-            Some("That display name cannot be used."),
+            Some(FormError::about(
+                DISPLAY_NAME,
+                "That display name cannot be used.",
+            )),
             false,
         )
         .status(StatusCode::BAD_REQUEST)
@@ -261,7 +268,8 @@ pub(crate) async fn profile_submit(
     {
         Ok(()) => {}
         Err(HostError::Refused(reason)) => {
-            return profile_page(&state, &csrf, &current, Some(&reason), false)
+            let error = FormError::about(DISPLAY_NAME, &reason);
+            return profile_page(&state, &csrf, &current, Some(error), false)
                 .status(StatusCode::BAD_REQUEST)
                 .render(&state);
         }
@@ -489,18 +497,20 @@ fn password_page(
     state: &AppState,
     csrf: &Csrf,
     current: &Current,
-    error: Option<&str>,
+    error: Option<FormError>,
     sign_out: bool,
 ) -> Page {
     let body = format!(
         "{alert}<form method=\"post\" action=\"{action}\">{csrf}\
          <input type=\"text\" name=\"username\" value=\"{user}\" autocomplete=\"username\" hidden>\n\
          <label for=\"current\">Current password</label>\n\
-         <input type=\"password\" id=\"current\" name=\"current\" autocomplete=\"current-password\" required>\n\
+         <input type=\"password\" id=\"current\" name=\"current\" autocomplete=\"current-password\" \
+         required{current_attrs}>\n\
          <label for=\"new\">New password</label>\n\
-         <input type=\"password\" id=\"new\" name=\"new\" autocomplete=\"new-password\" required>\n\
+         <input type=\"password\" id=\"new\" name=\"new\" autocomplete=\"new-password\" required{new_attrs}>\n\
          <label for=\"new2\">New password again</label>\n\
-         <input type=\"password\" id=\"new2\" name=\"new2\" autocomplete=\"new-password\" required>\n\
+         <input type=\"password\" id=\"new2\" name=\"new2\" autocomplete=\"new-password\" \
+         required{new2_attrs}>\n\
          <p class=\"check\"><input type=\"checkbox\" id=\"sign_out\" name=\"sign_out\" value=\"1\"{checked} \
          aria-describedby=\"sign_out-help\"> <label for=\"sign_out\">Also sign out all your \
          sessions</label></p>\n\
@@ -509,7 +519,10 @@ fn password_page(
          your password. A device whose keys are not backed up can lose access to older \
          encrypted messages.</p>\n\
          <div class=\"actions\"><button type=\"submit\">Change password</button></div></form>\n",
-        alert = alert(error),
+        alert = form_alert(error),
+        current_attrs = field(error, "current", None, false),
+        new_attrs = field(error, "new", None, false),
+        new2_attrs = field(error, "new2", None, false),
         action = esc(&account_path(state, AccountPage::Password)),
         csrf = hidden("csrf", &csrf.token(state, "password")),
         user = esc(&current.user.user_id),
@@ -528,6 +541,9 @@ pub(crate) async fn password_form(State(state): State<AppState>, headers: Header
     // ticked by default, as the legacy API's `logout_devices` defaults to true
     password_page(&state, &csrf, &current, None, true).render(&state)
 }
+
+/// The password field of the forms that ask for it to confirm, for the errors about it.
+const PASSWORD: &[&str] = &["password"];
 
 /// Checks the password of the signed-in user, rate-limited like the sign-in form. `Err` is the
 /// message for the user.
@@ -575,30 +591,33 @@ pub(crate) async fn password_submit(
     }
     let csrf = Csrf::of(&state, &headers);
     let sign_out = form.get("sign_out").is_some();
-    let refuse = |msg: &str| {
-        password_page(&state, &csrf, &current, Some(msg), sign_out)
+    let refuse = |error: FormError| {
+        password_page(&state, &csrf, &current, Some(error), sign_out)
             .status(StatusCode::BAD_REQUEST)
             .render(&state)
     };
+    const NEW: &[&str] = &["new", "new2"];
     let Some(new) = form.get("new") else {
-        return refuse("Choose a new password.");
+        return refuse(FormError::about(NEW, "Choose a new password."));
     };
     if form.get("new2") != Some(new) {
-        return refuse("The new passwords are not the same.");
+        return refuse(FormError::about(NEW, "The new passwords are not the same."));
     }
     if let Some(message) = state.config.registration_policy.password_error(new) {
-        return refuse(&message);
+        return refuse(FormError::about(NEW, &message));
     }
     match confirm_password(&state, &peer, &current.user.user_id, form.get("current")).await {
         Ok(()) => {}
-        Err(Ok(msg)) => return refuse(msg),
+        Err(Ok(msg)) => return refuse(FormError::about(&["current"], msg)),
         Err(Err(e)) => return host_failed(&state, e),
     }
     match state.host.set_password(&current.user.user_id, new).await {
         Ok(()) => {}
-        Err(HostError::Refused(reason)) => return refuse(&reason),
+        Err(HostError::Refused(reason)) => return refuse(FormError::about(NEW, &reason)),
         Err(HostError::Unsupported) => {
-            return refuse("This server does not let you change your password here.");
+            return refuse(FormError::form(
+                "This server does not let you change your password here.",
+            ));
         }
         Err(e) => return host_failed(&state, e),
     }
@@ -683,7 +702,7 @@ fn deactivation_page(
     state: &AppState,
     csrf: &Csrf,
     current: &Current,
-    error: Option<&str>,
+    error: Option<FormError>,
     erase: bool,
 ) -> Page {
     let body = format!(
@@ -692,14 +711,16 @@ fn deactivation_page(
          <form method=\"post\" action=\"{action}\">{csrf}\
          <input type=\"text\" name=\"username\" value=\"{user}\" autocomplete=\"username\" hidden>\n\
          <label for=\"password\">Your password, to confirm</label>\n\
-         <input type=\"password\" id=\"password\" name=\"password\" autocomplete=\"current-password\" required>\n\
+         <input type=\"password\" id=\"password\" name=\"password\" autocomplete=\"current-password\" \
+         required{password_attrs}>\n\
          <p class=\"check\"><input type=\"checkbox\" id=\"erase\" name=\"erase\" value=\"1\"{checked} \
          aria-describedby=\"erase-help\"> <label for=\"erase\">Also request erasure of my content</label></p>\n\
          <p class=\"note\" id=\"erase-help\">This server will hide your message content from people who \
          join your rooms later. Existing members and other servers may keep copies.</p>\n\
          <div class=\"actions\"><button type=\"submit\" class=\"danger\">Deactivate my account</button>\n\
          <a href=\"{back}\">Keep my account</a></div></form>\n",
-        alert = alert(error),
+        alert = form_alert(error),
+        password_attrs = field(error, "password", None, false),
         user = esc(&current.user.user_id),
         csrf = hidden(
             "csrf",
@@ -754,7 +775,7 @@ pub(crate) async fn deactivate_submit(
                 &state,
                 &Csrf::of(&state, &headers),
                 &current,
-                Some(msg),
+                Some(FormError::about(PASSWORD, msg)),
                 erase,
             )
             .status(StatusCode::BAD_REQUEST)
@@ -785,7 +806,7 @@ fn cross_signing_page(
     state: &AppState,
     csrf: &Csrf,
     current: &Current,
-    error: Option<&str>,
+    error: Option<FormError>,
 ) -> Page {
     let body = format!(
         "{alert}<p>Your cross-signing keys are your identity for encrypted messages: other \
@@ -800,9 +821,11 @@ fn cross_signing_page(
          <form method=\"post\" action=\"{action}\">{csrf}\
          <input type=\"text\" name=\"username\" value=\"{user}\" autocomplete=\"username\" hidden>\n\
          <label for=\"password\">Your password, to confirm</label>\n\
-         <input type=\"password\" id=\"password\" name=\"password\" autocomplete=\"current-password\" required>\n\
+         <input type=\"password\" id=\"password\" name=\"password\" autocomplete=\"current-password\" \
+         required{password_attrs}>\n\
          <div class=\"actions\"><button type=\"submit\" class=\"danger\">Allow the reset</button></div></form>\n",
-        alert = alert(error),
+        alert = form_alert(error),
+        password_attrs = field(error, "password", None, false),
         action = esc(&account_path(state, AccountPage::CrossSigning)),
         csrf = hidden("csrf", &csrf.token(state, "cross-signing")),
         user = esc(&current.user.user_id),
@@ -845,9 +868,14 @@ pub(crate) async fn cross_signing_submit(
     match confirm_password(&state, &peer, &current.user.user_id, form.get("password")).await {
         Ok(()) => {}
         Err(Ok(msg)) => {
-            return cross_signing_page(&state, &csrf, &current, Some(msg))
-                .status(StatusCode::BAD_REQUEST)
-                .render(&state);
+            return cross_signing_page(
+                &state,
+                &csrf,
+                &current,
+                Some(FormError::about(PASSWORD, msg)),
+            )
+            .status(StatusCode::BAD_REQUEST)
+            .render(&state);
         }
         Err(Err(e)) => return host_failed(&state, e),
     }

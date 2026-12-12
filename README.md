@@ -8,6 +8,10 @@ authorization side of it.
 
 λιθόστρωτον, "paved with stones": the Greek word for a mosaic floor.
 
+lithostroton is the sign-in of the [asaroton](https://asaroton.org/) homeserver. Its page there,
+[asaroton.org/sign-in](https://asaroton.org/sign-in/), shows the pages and lists the clients it
+has been tested with.
+
 ## What it does
 
 - Authorization server metadata (RFC 8414) for `GET /_matrix/client/v1/auth_metadata`.

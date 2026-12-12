@@ -595,7 +595,7 @@ fn call<T>(r: Result<T, HostError>, what: &str) -> Result<T, ContractViolation> 
     r.map_err(|e| ContractViolation(format!("{what} failed: {e}")))
 }
 
-/// Checks a [`Host`] against the contract lithostroton relies on: password checks, session
+/// Checks a [`Host`] against the contract Lithostroton relies on: password checks, session
 /// creation, token status, refresh rotation with the retry window and replay detection, and
 /// ending sessions. It needs an existing user who may sign in, with their password, and
 /// [`Host::authenticate`] to stand for a request made with an access token. It creates and
@@ -645,7 +645,7 @@ pub async fn check_host(
         user_id: user.user_id.clone(),
         device_id: device.clone(),
         client_id: "lithocheck-client".into(),
-        client_name: Some("lithostroton host check".into()),
+        client_name: Some("Lithostroton host check".into()),
         scope: format!("urn:matrix:client:api:* urn:matrix:client:device:{device}"),
     };
     let t1 = call(host.create_session(new.clone()).await, "create_session")?;

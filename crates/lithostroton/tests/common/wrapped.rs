@@ -42,7 +42,7 @@ impl Wrapped {
         }
     }
 
-    /// Writes a new browser-session generation for the user, as lithostroton does when the
+    /// Writes a new browser-session generation for the user, as Lithostroton does when the
     /// password changes.
     async fn revoke_browsers(&self, user_id: &str, new_password: &str) {
         let generation = serde_json::to_vec(&format!("changed to {new_password}")).unwrap();

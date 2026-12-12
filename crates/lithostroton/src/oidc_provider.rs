@@ -35,7 +35,7 @@ const METADATA_TTL: Duration = Duration::from_secs(10 * 60);
 const KEYS_REFETCH: Duration = Duration::from_secs(60);
 
 /// An upstream provider registered by the homeserver operator. Register the exact callback URL
-/// shown by lithostroton at this provider. The issuer string includes any significant trailing slash.
+/// shown by Lithostroton at this provider. The issuer string includes any significant trailing slash.
 #[derive(Clone)]
 pub struct OidcProvider {
     pub id: String,

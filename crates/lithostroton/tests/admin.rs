@@ -338,7 +338,7 @@ async fn administrator_tokens_need_the_permission_even_if_the_host_trusts_the_co
     host.admin_allowed.store(false, Ordering::Relaxed);
     let r = refresh(&lab, &client, token, None).await;
     assert_oauth_error(&r, StatusCode::BAD_REQUEST, "invalid_grant");
-    // the refusal was lithostroton's own
+    // the refusal was Lithostroton's own
     host.admin_allowed.store(true, Ordering::Relaxed);
     let r = refresh(&lab, &client, token, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);

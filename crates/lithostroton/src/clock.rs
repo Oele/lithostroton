@@ -1,4 +1,4 @@
-//! The time lithostroton goes by: the system's, or one a test moves by hand.
+//! The time Lithostroton goes by: the system's, or one a test moves by hand.
 
 use std::{
     fmt,
@@ -6,7 +6,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-/// Where lithostroton reads the time: [`Clock::system`] unless a test supplies its own.
+/// Where Lithostroton reads the time: [`Clock::system`] unless a test supplies its own.
 #[derive(Clone)]
 pub struct Clock(Arc<dyn Fn() -> SystemTime + Send + Sync>);
 

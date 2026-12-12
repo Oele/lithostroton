@@ -19,7 +19,7 @@ pub const ADMIN_SCOPE: &str = "urn:synapse:admin:*";
 ///
 /// A public client's `client_id` is not an identity: clients do not authenticate, and anyone
 /// who registers identical metadata gets the same `client_id`. What a trusted `client_id`
-/// guarantees is where its tokens go: lithostroton grants [`ADMIN_SCOPE`] only through the
+/// guarantees is where its tokens go: Lithostroton grants [`ADMIN_SCOPE`] only through the
 /// authorization code grant, whose code reaches only a redirect URI of the registration, and
 /// refuses it on the device authorization grant, whose tokens go to whoever polls. Trust a
 /// registration only for redirect URIs that nobody else can receive.

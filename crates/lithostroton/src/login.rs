@@ -2,7 +2,7 @@
 //!
 //! Where the browser goes after signing in is never a URL from the request: it is a
 //! [`Next`], a reference to a sign-in request, a device code or the account page, which
-//! lithostroton turns into a path of its own. So the pages cannot be made to redirect
+//! Lithostroton turns into a path of its own. So the pages cannot be made to redirect
 //! anywhere else.
 
 use axum::{

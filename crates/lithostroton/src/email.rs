@@ -63,7 +63,7 @@ pub enum EmailVerification<'a> {
 /// The account database and delivery queue for email. Implement this and return it from
 /// [`crate::Host::account_email`] to enable the email forms and sign-in.
 ///
-/// Every address passed in is normalized by lithostroton. Give a verified address at
+/// Every address passed in is normalized by Lithostroton. Give a verified address at
 /// most one owner across all users. Locked and deactivated users cannot use these flows.
 /// Revoke outstanding proofs on password changes (including through other APIs), address
 /// removal, and deactivation. Deactivation must also release the user's addresses.
@@ -71,7 +71,7 @@ pub enum EmailVerification<'a> {
 pub trait AccountEmail: Send + Sync {
     /// Check the password and read the credential version in the same database snapshot.
     /// Rotate this opaque version atomically when changing a password or deactivating a user.
-    /// lithostroton also calls this with an address no account owns, and with a password
+    /// Lithostroton also calls this with an address no account owns, and with a password
     /// that cannot match, so that sign-in by email takes as long for unknown addresses and
     /// over its rate limit: take as long as for a wrong password of a known user.
     async fn check_password_versioned(

@@ -1,4 +1,4 @@
-//! What the host decides: where lithostroton is served, what it offers, how long things
+//! What the host decides: where Lithostroton is served, what it offers, how long things
 //! live, how hard it limits.
 
 use std::time::Duration;
@@ -7,11 +7,11 @@ use url::Url;
 
 use crate::clock::Clock;
 
-/// lithostroton's configuration, from the host. [`Config::new`] gives the defaults.
+/// Lithostroton's configuration, from the host. [`Config::new`] gives the defaults.
 #[derive(Clone, Debug)]
 pub struct Config {
     /// The issuer: the absolute URL the router is served under, with a trailing slash, for
-    /// instance `https://matrix.example.org/_lithostroton/`. Every endpoint lithostroton
+    /// instance `https://matrix.example.org/_lithostroton/`. Every endpoint Lithostroton
     /// advertises is below it. It must use `https`, except on a loopback host (`localhost`,
     /// `127.0.0.1`, `[::1]`) for tests and labs.
     pub issuer: Url,
@@ -32,7 +32,7 @@ pub struct Config {
     /// Whether the account pages are served and advertised (`account_management_uri`). On by
     /// default.
     pub account_management: bool,
-    /// Whether lithostroton sends CORS headers on the endpoints that clients call from web
+    /// Whether Lithostroton sends CORS headers on the endpoints that clients call from web
     /// pages (metadata, registration, token, revocation, device authorization). On by
     /// default. Turn it off if the host adds the same headers to everything it serves:
     /// a response with the header twice is refused by browsers.
@@ -41,7 +41,7 @@ pub struct Config {
     pub rendezvous: RendezvousConfig,
     pub lifetimes: Lifetimes,
     pub rate_limits: RateLimits,
-    /// Where lithostroton reads the time.
+    /// Where Lithostroton reads the time.
     pub clock: Clock,
 }
 
@@ -253,7 +253,7 @@ pub enum ConfigError {
     CodeLifetime,
 }
 
-/// The issuer as lithostroton uses it: with a trailing slash, its origin and its path.
+/// The issuer as Lithostroton uses it: with a trailing slash, its origin and its path.
 #[derive(Clone, Debug)]
 pub(crate) struct Issuer {
     /// `https://host[:port]/path/`

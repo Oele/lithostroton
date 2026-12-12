@@ -1,4 +1,4 @@
-//! lithostroton's own state: registered clients, sign-in requests in progress, codes,
+//! Lithostroton's own state: registered clients, sign-in requests in progress, codes,
 //! browser sessions. Users, devices and tokens are the host's ([`crate::Host`]); this is the
 //! rest.
 //!
@@ -18,7 +18,7 @@
 //! Keys of entries that stand for a secret (an authorization code, a device code, a browser
 //! session) are a SHA-256 digest of it: the store never holds a working secret.
 //!
-//! The kinds lithostroton uses, and how long their entries live:
+//! The kinds Lithostroton uses, and how long their entries live:
 //!
 //! | kind              | what                                         | lives               |
 //! |-------------------|----------------------------------------------|---------------------|
@@ -93,7 +93,7 @@ pub trait Store: Send + Sync + 'static {
     /// Removes the entry under `(kind, key)`, if any.
     async fn delete(&self, kind: &str, key: &str) -> Result<(), StoreError>;
 
-    /// Removes expired entries. lithostroton calls this every few minutes; a store that
+    /// Removes expired entries. Lithostroton calls this every few minutes; a store that
     /// removes them by itself can leave it as it is.
     async fn purge_expired(&self) -> Result<(), StoreError> {
         Ok(())
@@ -235,7 +235,7 @@ impl Store for MemoryStore {
     }
 }
 
-/// The store with JSON values: what the rest of lithostroton uses.
+/// The store with JSON values: what the rest of Lithostroton uses.
 #[derive(Clone)]
 pub(crate) struct Typed(pub Arc<dyn Store>);
 

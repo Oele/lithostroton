@@ -1,4 +1,4 @@
-# lithostroton
+# Lithostroton
 
 An OAuth 2.0 authorization server for Matrix homeservers, in Rust, built to run inside the
 homeserver's own process. It implements the
@@ -8,7 +8,7 @@ authorization side of it.
 
 λιθόστρωτον, "paved with stones": the Greek word for a mosaic floor.
 
-lithostroton is the sign-in of the [asaroton](https://asaroton.org/) homeserver. Its page there,
+Lithostroton is the sign-in of the [Asaroton](https://asaroton.org/) homeserver. Its page there,
 [asaroton.org/sign-in](https://asaroton.org/sign-in/), shows the pages and lists the clients it
 has been tested with.
 
@@ -53,10 +53,10 @@ has been tested with.
 
 The homeserver owns users, devices and tokens. It implements the `Host` trait: check a
 password, create a device with an access token and a refresh token, report what a token is,
-refresh, end a session, list devices, and a few more. lithostroton keeps no copies, and since
+refresh, end a session, list devices, and a few more. Lithostroton keeps no copies, and since
 the homeserver issues the tokens, its own token check accepts them.
 
-lithostroton's own state (registered clients, sign-ins in progress, browser sessions) goes in a
+Lithostroton's own state (registered clients, sign-ins in progress, browser sessions) goes in a
 `Store`: a small key-value interface a homeserver keeps in one table of its database, or
 `MemoryStore`.
 
@@ -66,7 +66,7 @@ with its normal Matrix API and device scopes. Only the authorization code grant 
 scope: its consent page shows a separate administrator-access warning and requires explicit
 consent. The device authorization grant refuses it, since its tokens go to whoever polls and
 a public client's `client_id` is no identity (identical metadata gets the same one).
-lithostroton and the host check the user and client when approving the request, issuing
+Lithostroton and the host check the user and client when approving the request, issuing
 tokens and rotating them. The host's admin API must check each token's granted scope, client
 and current permission before performing the requested operation. A normal OAuth session
 stays an ordinary session even for a server administrator. Hosts without this capability
@@ -138,11 +138,11 @@ of checks a homeserver can run against its own `Host` implementation, and
 `cargo test` runs the unit and integration tests (an in-memory host, a browser with a cookie
 jar, the clients' side of every flow, and the security rules below).
 
-`cargo run -p lithostroton-sdk-check` checks lithostroton with clients written by others:
+`cargo run -p lithostroton-sdk-check` checks Lithostroton with clients written by others:
 matrix-rust-sdk's OAuth client (registration, authorization code, refresh, logout) and the
 `oauth2` crate's device authorization grant, against an in-process lab served over https. With
 `--homeserver URL --user NAME --password PASSWORD` it runs against a homeserver that embeds
-lithostroton.
+Lithostroton.
 
 ## Security
 
@@ -156,7 +156,7 @@ To report a vulnerability, please don't open an issue: see [SECURITY.md](SECURIT
 
 ## Origin
 
-lithostroton is written from the Matrix specification, the MSCs behind it and the IETF RFCs. It
+Lithostroton is written from the Matrix specification, the MSCs behind it and the IETF RFCs. It
 contains no code from other implementations of this API, and uses only permissively licensed
 libraries.
 

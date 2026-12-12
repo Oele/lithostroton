@@ -1,4 +1,4 @@
-//! Browser sessions: a browser that signed in on lithostroton's pages. The cookie holds a
+//! Browser sessions: a browser that signed in on Lithostroton's pages. The cookie holds a
 //! random ID; the store holds its digest.
 
 use http::{HeaderMap, HeaderValue};

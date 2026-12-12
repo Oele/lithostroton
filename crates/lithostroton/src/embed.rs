@@ -1,4 +1,4 @@
-//! lithostroton inside a homeserver's process: started with the homeserver's [`Host`] and a
+//! Lithostroton inside a homeserver's process: started with the homeserver's [`Host`] and a
 //! [`Store`], serving its routes as an axum router that the homeserver mounts under the
 //! issuer's path.
 
@@ -42,14 +42,14 @@ const SWEEP_EVERY: Duration = Duration::from_secs(300);
 /// The largest request body any route reads.
 const MAX_BODY: usize = 64 * 1024;
 
-/// Why lithostroton did not start.
+/// Why Lithostroton did not start.
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
     #[error(transparent)]
     Config(#[from] ConfigError),
 }
 
-/// lithostroton running in the caller's process.
+/// Lithostroton running in the caller's process.
 ///
 /// ```no_run
 /// # async fn f(host: std::sync::Arc<dyn lithostroton::Host>) -> Result<(), Box<dyn std::error::Error>> {
@@ -99,7 +99,7 @@ impl Embedded {
                 let stopped = stopped.load(Ordering::Acquire);
                 async move {
                     if stopped {
-                        (StatusCode::SERVICE_UNAVAILABLE, "lithostroton has stopped")
+                        (StatusCode::SERVICE_UNAVAILABLE, "Lithostroton has stopped")
                             .into_response()
                     } else {
                         next.run(req).await
@@ -121,7 +121,7 @@ impl Embedded {
                 }
             }
         });
-        tracing::info!(issuer = %state.issuer.url, "lithostroton started");
+        tracing::info!(issuer = %state.issuer.url, "Lithostroton started");
         Ok(Embedded {
             state,
             routes: Arc::new(RwLock::new(Some(routes))),
@@ -170,7 +170,7 @@ impl Embedded {
         self.stopped.store(true, Ordering::Release);
         self.sweeper.abort();
         let _ = self.sweeper.await;
-        tracing::info!("lithostroton stopped");
+        tracing::info!("Lithostroton stopped");
     }
 }
 
@@ -182,7 +182,7 @@ fn stoppable(routes: Arc<RwLock<Option<Router>>>) -> Router {
             Ok::<_, Infallible>(match served {
                 Some(served) => served.oneshot(req).await?,
                 None => {
-                    (StatusCode::SERVICE_UNAVAILABLE, "lithostroton has stopped").into_response()
+                    (StatusCode::SERVICE_UNAVAILABLE, "Lithostroton has stopped").into_response()
                 }
             })
         }

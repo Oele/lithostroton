@@ -1,6 +1,6 @@
-//! What lithostroton asks of the homeserver it runs in.
+//! What Lithostroton asks of the homeserver it runs in.
 //!
-//! The homeserver owns users, devices and tokens. lithostroton checks passwords, creates
+//! The homeserver owns users, devices and tokens. Lithostroton checks passwords, creates
 //! sessions, refreshes and ends them through the [`Host`] trait, and keeps no copies: the
 //! access tokens are the homeserver's own, so its usual token check accepts them, without
 //! an introspection round trip.
@@ -43,10 +43,10 @@ pub struct Session {
     pub user_id: String,
     pub device_id: String,
     /// The client from [`NewSession::client_id`]; `None` for a session that did not come
-    /// from lithostroton (a password login of the legacy API).
+    /// from Lithostroton (a password login of the legacy API).
     pub client_id: Option<String>,
     /// The scope from [`NewSession::scope`]; `None` for a session that did not come from
-    /// lithostroton.
+    /// Lithostroton.
     pub scope: Option<String>,
 }
 
@@ -84,7 +84,7 @@ pub enum TokenStatus {
     /// tokens that replaced it have not been used yet).
     Active { kind: TokenKind, session: Session },
     /// A refresh token that was replaced, and whose replacement has since been used. Someone
-    /// holds a token that should be gone: lithostroton ends the session
+    /// holds a token that should be gone: Lithostroton ends the session
     /// ([`Host::end_session`]), as the specification recommends.
     ///
     /// A host that does not remember replaced tokens reports them as [`TokenStatus::Unknown`]
@@ -101,7 +101,7 @@ pub struct Device {
     pub display_name: Option<String>,
     pub last_seen: Option<SystemTime>,
     pub last_seen_ip: Option<String>,
-    /// The OAuth client of the device's session, if it came from lithostroton.
+    /// The OAuth client of the device's session, if it came from Lithostroton.
     pub client_id: Option<String>,
 }
 
@@ -161,7 +161,7 @@ pub trait AccountDeactivation: Send + Sync {
     async fn deactivate_account(&self, user_id: &str, erase: bool) -> Result<(), HostError>;
 }
 
-/// The homeserver lithostroton runs in. Every method may be called concurrently.
+/// The homeserver Lithostroton runs in. Every method may be called concurrently.
 ///
 /// User IDs are full Matrix user IDs (`@alice:example.org`).
 #[async_trait]
@@ -193,7 +193,7 @@ pub trait Host: Send + Sync + 'static {
     /// deactivated or locked account), without saying which.
     ///
     /// For an unknown user, take about as long as for a known one (hash a dummy), so that
-    /// timing does not tell which users exist. lithostroton rate-limits the calls.
+    /// timing does not tell which users exist. Lithostroton rate-limits the calls.
     async fn check_password(
         &self,
         username: &str,
@@ -290,7 +290,7 @@ pub trait Host: Send + Sync + 'static {
         self.create_user(new).await
     }
 
-    /// Changes the user's password (the user gave the current one and lithostroton checked
+    /// Changes the user's password (the user gave the current one and Lithostroton checked
     /// it with [`Host::check_password`]). The host may end the user's other sessions, as a
     /// password change through the legacy API can.
     async fn set_password(&self, _user_id: &str, _new_password: &str) -> Result<(), HostError> {

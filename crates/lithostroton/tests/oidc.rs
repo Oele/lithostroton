@@ -205,7 +205,7 @@ fn document(p: &Provider) -> Value {
         "issuer": p.issuer, "authorization_endpoint": format!("{}/authorize", p.issuer),
         "token_endpoint": format!("{}/token", p.issuer), "jwks_uri": jwks_uri,
         "response_types_supported": ["code"], "subject_types_supported": ["public"],
-        // what the defects need: lithostroton must refuse these itself
+        // what the defects need: Lithostroton must refuse these itself
         "id_token_signing_alg_values_supported": ["RS256", "EdDSA", "HS256", "none"]
     })
 }
@@ -394,7 +394,7 @@ async fn provider(secret: Option<&'static str>, key: Key) -> Arc<Provider> {
     p
 }
 
-/// lithostroton with this provider, and external identities enabled.
+/// Lithostroton with this provider, and external identities enabled.
 async fn lab(p: &Provider) -> Lab {
     let issuer = p.issuer.clone();
     let secret = p.secret.map(str::to_owned);
@@ -986,7 +986,7 @@ fn capture_log() {
 
 #[tokio::test]
 async fn the_log_says_why_a_sign_in_failed_without_its_secrets() {
-    // the test's runtime, its provider and lithostroton all run on this thread
+    // the test's runtime, its provider and Lithostroton all run on this thread
     capture_log();
     let p = provider(Some(SECRET), Key::ed(1, "lab-key")).await;
     let lab = lab(&p).await;

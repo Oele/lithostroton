@@ -1,4 +1,4 @@
-//! One or more tests for each security rule: RFC 9700 and the rules lithostroton was started
+//! One or more tests for each security rule: RFC 9700 and the rules Lithostroton was started
 //! under.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]

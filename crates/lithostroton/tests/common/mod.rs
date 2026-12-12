@@ -1,4 +1,4 @@
-//! The test harness: lithostroton with a [`MemoryHost`] and a [`MemoryStore`] on a manual
+//! The test harness: Lithostroton with a [`MemoryHost`] and a [`MemoryStore`] on a manual
 //! clock, called in process, a browser with a cookie jar, and a Matrix client's side of the
 //! flows.
 
@@ -97,7 +97,7 @@ impl Lab {
         Self::build(tweak, setup, |host, _| host).await
     }
 
-    /// A lab whose lithostroton calls a [`Wrapped`] host around `lab.host`.
+    /// A lab whose Lithostroton calls a [`Wrapped`] host around `lab.host`.
     pub async fn with_wrapped_host(tweak: impl FnOnce(&mut Config)) -> (Lab, Arc<Wrapped>) {
         let mut wrapped = None;
         let lab = Self::build(

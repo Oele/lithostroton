@@ -38,7 +38,7 @@ pub(crate) enum ApplicationType {
     Native,
 }
 
-/// The metadata lithostroton registers for a client: what it understood and accepted of what
+/// The metadata Lithostroton registers for a client: what it understood and accepted of what
 /// the client sent. Localized variants (`client_name#fr`) are not registered.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ClientMetadata {

@@ -10,7 +10,7 @@
 //! # Embedding
 //!
 //! The homeserver implements [`Host`]: it checks passwords, creates devices and issues their
-//! access and refresh tokens, refreshes and ends them. lithostroton keeps no copy of users,
+//! access and refresh tokens, refreshes and ends them. Lithostroton keeps no copy of users,
 //! devices or tokens; its own state (registered clients, sign-ins in progress, browser
 //! sessions) is in a [`Store`], which the host keeps in its database or in memory
 //! ([`MemoryStore`]).

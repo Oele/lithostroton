@@ -8,7 +8,7 @@ use subtle::ConstantTimeEq;
 /// `N` bytes from the operating system's random source.
 pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
     let mut bytes = [0u8; N];
-    // Without a working random source nothing lithostroton hands out is safe: stop here
+    // Without a working random source nothing Lithostroton hands out is safe: stop here
     // rather than hand out something guessable.
     #[allow(clippy::expect_used)]
     getrandom::fill(&mut bytes).expect("the operating system's random source failed");

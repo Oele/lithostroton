@@ -1,4 +1,4 @@
-//! Checks lithostroton with clients written by others:
+//! Checks Lithostroton with clients written by others:
 //!
 //! - matrix-rust-sdk's OAuth client: discovery, dynamic registration, the authorization code
 //!   grant, a refresh, and logout (revocation);
@@ -8,9 +8,9 @@
 //! The browser's part (sign in, consent, entering the device's code) is done over HTTP by
 //! this program, as a browser would.
 //!
-//! Without arguments it starts lithostroton in this process, with an in-memory homeserver, on
+//! Without arguments it starts Lithostroton in this process, with an in-memory homeserver, on
 //! https://127.0.0.1:39401 with a certificate made for the run. With `--homeserver URL --user NAME --password PASSWORD` it runs against a
-//! homeserver that embeds lithostroton.
+//! homeserver that embeds Lithostroton.
 //!
 //! ```sh
 //! cargo run -p lithostroton-sdk-check
@@ -108,7 +108,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-// ---- the lab: lithostroton and the few homeserver endpoints the clients call ----
+// ---- the lab: Lithostroton and the few homeserver endpoints the clients call ----
 
 async fn start_lab() -> Result<()> {
     let host = Arc::new(MemoryHost::new(
@@ -160,10 +160,10 @@ async fn start_lab() -> Result<()> {
     let listener =
         std::net::TcpListener::bind(addr).with_context(|| format!("binding {LAB_ADDR}"))?;
     listener.set_nonblocking(true)?;
+    let server = axum_server::from_tcp_rustls(listener, tls)?;
     tokio::spawn(async move {
         let _keep = oauth;
-        axum_server::from_tcp_rustls(listener, tls)
-            .expect("a bound listener")
+        server
             .serve(app.into_make_service_with_connect_info::<SocketAddr>())
             .await
     });
@@ -274,7 +274,7 @@ impl Browser {
         self.finish(resp).await
     }
 
-    /// Follows a redirect of lithostroton's: a path, relative to `base`.
+    /// Follows a redirect of Lithostroton's: a path, relative to `base`.
     fn follow(base: &Url, page: &Page) -> Result<Url> {
         let loc = page
             .location

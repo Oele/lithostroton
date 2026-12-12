@@ -14,7 +14,7 @@ pub(crate) const DEVICE_SCOPE_PREFIXES: [&str; 2] = [
     "urn:matrix:org.matrix.msc2967.client:device:",
 ];
 
-/// Accepted and left out of the granted scope: lithostroton is not an OpenID Provider and
+/// Accepted and left out of the granted scope: Lithostroton is not an OpenID Provider and
 /// issues no ID token. Some clients ask for it out of habit.
 const OPENID: &str = "openid";
 
@@ -63,7 +63,7 @@ fn is_scope_token(token: &str) -> bool {
             .all(|b| b == 0x21 || (0x23..=0x5B).contains(&b) || (0x5D..=0x7E).contains(&b))
 }
 
-/// Whether `id` is a device ID lithostroton accepts for a new session: 1 to 255 characters of a
+/// Whether `id` is a device ID Lithostroton accepts for a new session: 1 to 255 characters of a
 /// scope token (RFC 6749 section 3.3).
 ///
 /// The specification asks clients to use only unreserved characters (RFC 3986 section 2.3) and

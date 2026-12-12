@@ -1,6 +1,6 @@
 [package]
 name = "lithostroton-sdk-check"
-description = "Checks lithostroton with independent clients: matrix-rust-sdk's OAuth client and the oauth2 crate"
+description = "Checks Lithostroton with independent clients: matrix-rust-sdk's OAuth client and the oauth2 crate"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

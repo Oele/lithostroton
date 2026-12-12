@@ -148,6 +148,8 @@ redirects, PKCE S256 always, CSRF tokens on every form, `frame-ancestors 'none'`
 checks and token requests, secrets stored as digests, nothing secret in logs. Each rule has a
 test in `crates/lithostroton/tests/`.
 
+To report a vulnerability, please don't open an issue: see [SECURITY.md](SECURITY.md).
+
 ## Origin
 
 lithostroton is written from the Matrix specification, the MSCs behind it and the IETF RFCs. It

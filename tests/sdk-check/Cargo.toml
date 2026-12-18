@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 lithostroton = { path = "../../crates/lithostroton", features = ["testing"] }
-matrix-sdk = { version = "=0.20.1", default-features = false }
+matrix-sdk = { version = "=0.21.0", default-features = false }
 ruma = "0.18"
 oauth2 = { version = "5", default-features = false }
 oauth2-reqwest = { version = "=0.1.0-alpha.3", default-features = false }

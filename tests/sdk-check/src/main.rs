@@ -1,9 +1,10 @@
 //! Checks Lithostroton with clients written by others:
 //!
 //! - matrix-rust-sdk's OAuth client: discovery, dynamic registration, the authorization code
-//!   grant, a refresh, and logout (revocation);
-//! - the `oauth2` crate: the device authorization grant of RFC 8628 with its polling, a
-//!   refresh, and revocation.
+//!   grant and the device authorization grant of RFC 8628, each with a refresh and logout
+//!   (revocation);
+//! - the `oauth2` crate: the device authorization grant with its polling, a refresh, and
+//!   revocation.
 //!
 //! The browser's part (sign in, consent, entering the device's code) is done over HTTP by
 //! this program, as a browser would.
@@ -34,8 +35,9 @@ use axum::{
 use lithostroton::{Config, Embedded, MemoryStore, testing::MemoryHost};
 use matrix_sdk::{
     Client,
-    authentication::oauth::registration::{
-        ApplicationType, ClientMetadata, Localized, OAuthGrantType,
+    authentication::oauth::{
+        ClientRegistrationData,
+        registration::{ApplicationType, ClientMetadata, Localized, OAuthGrantType},
     },
     utils::UrlOrQuery,
 };
@@ -100,6 +102,10 @@ async fn main() -> Result<()> {
         .await
         .context("matrix-sdk: authorization code grant")?;
     println!("ok  matrix-sdk: register, authorization code, whoami, refresh, logout");
+    device_code_with_matrix_sdk(&homeserver, &user, &password)
+        .await
+        .context("matrix-sdk: device authorization grant")?;
+    println!("ok  matrix-sdk: device code, whoami, refresh, logout");
     device_grant_with_oauth2(&homeserver, &user, &password)
         .await
         .context("oauth2: device authorization grant")?;
@@ -398,43 +404,34 @@ fn hidden(html: &str, name: &str, after: Option<&str>) -> Result<String> {
     Ok(html[start..end].replace("&amp;", "&"))
 }
 
-// ---- matrix-sdk: authorization code grant ----
+// ---- matrix-sdk ----
 
-async fn authorization_code_with_matrix_sdk(
-    homeserver: &str,
-    user: &str,
-    password: &str,
-) -> Result<()> {
+/// A matrix-sdk client of `homeserver` that trusts the lab's certificate.
+async fn sdk_client(homeserver: &str) -> Result<Client> {
     let mut builder = Client::builder().homeserver_url(homeserver);
     if let Some(der) = LAB_CERT.get() {
         builder = builder.add_root_certificates(vec![reqwest::Certificate::from_der(der)?]);
     }
-    let client = builder.build().await?;
-    let oauth = client.oauth();
-    let metadata = oauth.server_metadata().await?;
-    println!("    issuer {}", metadata.issuer);
+    Ok(builder.build().await?)
+}
 
-    let redirect: Url = "http://127.0.0.1/callback".parse()?;
+/// The registration of a native client with these grant types.
+fn sdk_registration(
+    name: &str,
+    grant_types: Vec<OAuthGrantType>,
+) -> Result<ClientRegistrationData> {
     let mut client_metadata = ClientMetadata::new(
         ApplicationType::Native,
-        vec![OAuthGrantType::AuthorizationCode {
-            redirect_uris: vec![redirect.clone()],
-        }],
+        grant_types,
         Localized::new("https://lithostroton.invalid/".parse()?, []),
     );
-    client_metadata.client_name = Some(Localized::new("lithostroton sdk check".to_owned(), []));
-    let registration = ruma::serde::Raw::new(&client_metadata)?;
+    client_metadata.client_name = Some(Localized::new(name.to_owned(), []));
+    Ok(ruma::serde::Raw::new(&client_metadata)?.into())
+}
 
-    let data = oauth
-        .login(redirect, None, Some(registration.into()), None)
-        .build()
-        .await?;
-    // the browser
-    let mut browser = Browser::new()?;
-    let back = browser.authorize(&data.url, user, password).await?;
-    ensure!(back.port().is_some() || back.host_str() == Some("127.0.0.1"));
-    oauth.finish_login(UrlOrQuery::Url(back)).await?;
-
+/// After a login: whoami, a refresh, whoami again, and logout, after which the access token
+/// no longer works.
+async fn sdk_session(client: &Client, homeserver: &str) -> Result<()> {
     let user_id = client
         .user_id()
         .context("no user ID after login")?
@@ -446,7 +443,13 @@ async fn authorization_code_with_matrix_sdk(
     println!("    signed in as {user_id}, device {device_id}");
     let me = client.whoami().await?;
     ensure!(me.user_id == user_id, "whoami says {}", me.user_id);
+    ensure!(
+        me.device_id.as_deref() == Some(&*device_id),
+        "whoami says device {:?}",
+        me.device_id
+    );
 
+    let oauth = client.oauth();
     let before = client.access_token().context("no access token")?;
     oauth.refresh_access_token().await?;
     let after = client
@@ -470,6 +473,74 @@ async fn authorization_code_with_matrix_sdk(
         "the access token still works after logout: {status}"
     );
     Ok(())
+}
+
+async fn authorization_code_with_matrix_sdk(
+    homeserver: &str,
+    user: &str,
+    password: &str,
+) -> Result<()> {
+    let client = sdk_client(homeserver).await?;
+    let oauth = client.oauth();
+    let metadata = oauth.server_metadata().await?;
+    println!("    issuer {}", metadata.issuer);
+
+    let redirect: Url = "http://127.0.0.1/callback".parse()?;
+    let registration = sdk_registration(
+        "lithostroton sdk check",
+        vec![OAuthGrantType::AuthorizationCode {
+            redirect_uris: vec![redirect.clone()],
+        }],
+    )?;
+    let data = oauth
+        .login(redirect, None, Some(registration), None)
+        .build()
+        .await?;
+    // the browser
+    let mut browser = Browser::new()?;
+    let back = browser.authorize(&data.url, user, password).await?;
+    ensure!(back.port().is_some() || back.host_str() == Some("127.0.0.1"));
+    oauth.finish_login(UrlOrQuery::Url(back)).await?;
+    sdk_session(&client, homeserver).await
+}
+
+async fn device_code_with_matrix_sdk(homeserver: &str, user: &str, password: &str) -> Result<()> {
+    let client = sdk_client(homeserver).await?;
+    let registration = sdk_registration(
+        "lithostroton sdk device check",
+        vec![OAuthGrantType::DeviceCode],
+    )?;
+    let login = client
+        .oauth()
+        .login_with_device_code(None, Some(registration), None)
+        .await?;
+    println!(
+        "    user code {} at {}",
+        login.user_code(),
+        login.verification_uri()
+    );
+    let expected_device = login.device_id().to_owned();
+
+    // the user, in a browser, meanwhile
+    let complete = login
+        .verification_uri_complete()
+        .context("no verification_uri_complete")?
+        .clone();
+    let (user, password) = (user.to_owned(), password.to_owned());
+    let approval = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        Browser::new()?
+            .allow_device(&complete, &user, &password)
+            .await
+    });
+    login.finish().await?;
+    approval.await??;
+    ensure!(
+        client.device_id() == Some(&*expected_device),
+        "signed in with device {:?}, not {expected_device}",
+        client.device_id()
+    );
+    sdk_session(&client, homeserver).await
 }
 
 // ---- the oauth2 crate: device authorization grant ----

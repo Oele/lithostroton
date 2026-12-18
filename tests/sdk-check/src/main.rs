@@ -5,20 +5,29 @@
 //!   (revocation);
 //! - the `oauth2` crate: the device authorization grant with its polling, a refresh, and
 //!   revocation;
-//! - with the cargo feature `qr`, in the lab: sign-in with a QR code between two matrix-sdk
-//!   clients, over the rendezvous of MSC4388 and of MSC4108, both ways round (see `qr.rs`).
+//! - with the cargo feature `qr`: sign-in with a QR code between two matrix-sdk clients, over
+//!   the rendezvous of MSC4388 and of MSC4108, both ways round (see `qr.rs`). In the lab
+//!   always; against a homeserver only with `--qr`.
 //!
 //! The browser's part (sign in, consent, entering the device's code) is done over HTTP by
 //! this program, as a browser would.
 //!
 //! Without arguments it starts Lithostroton in this process, with an in-memory homeserver, on
-//! https://127.0.0.1:39401 with a certificate made for the run. With `--homeserver URL --user NAME --password PASSWORD` it runs against a
-//! homeserver that embeds Lithostroton.
+//! https://127.0.0.1:39401 with a certificate made for the run. With `--homeserver URL --user
+//! NAME --password PASSWORD` it runs against a homeserver that embeds Lithostroton.
+//!
+//! **`--qr` gives the account new cross-signing keys.** The QR check's existing device
+//! bootstraps cross-signing, which replaces the account's identity: other users and the
+//! account's other devices lose the verification they had. It is meant for a throwaway account
+//! on a throwaway server, one that has no cross-signing keys yet; on an account that has them,
+//! the check stops before it changes anything.
 //!
 //! ```sh
 //! cargo run -p lithostroton-sdk-check
 //! cargo run -p lithostroton-sdk-check --features qr
 //! cargo run -p lithostroton-sdk-check -- --homeserver https://matrix.example.org --user alice --password ...
+//! # a throwaway account only: it gets new cross-signing keys
+//! cargo run -p lithostroton-sdk-check --features qr -- --homeserver https://matrix.example.org --user throwaway --password ... --qr
 //! ```
 
 use std::{
@@ -56,20 +65,120 @@ use url::Url;
 mod qr;
 
 const LAB_ADDR: &str = "127.0.0.1:39401";
+const LAB_USER: &str = "alice";
+const LAB_PASSWORD: &str = "a password for the sdk check";
 
-/// The lab's certificate (DER), which the clients of this run trust.
-static LAB_CERT: OnceLock<Vec<u8>> = OnceLock::new();
+const USAGE: &str = "\
+Checks Lithostroton with matrix-rust-sdk's OAuth client and the oauth2 crate.
 
-/// An HTTP client that does not follow redirects and trusts the lab's certificate.
+usage:
+  lithostroton-sdk-check
+      the lab: Lithostroton in this process, on https://127.0.0.1:39401
+  lithostroton-sdk-check --homeserver URL --user NAME --password PASSWORD [--qr]
+      a homeserver that embeds Lithostroton
+  lithostroton-sdk-check --lab-as-external [--qr]
+      the lab, checked the way --homeserver checks a homeserver (to try that path)
+
+  --qr  also against --homeserver: sign-in with a QR code between two matrix-sdk
+        clients, over MSC4388 and MSC4108. Needs the cargo feature qr.
+        WARNING: it gives the account NEW CROSS-SIGNING KEYS. Use it only with a
+        throwaway account on a throwaway server, one that has no cross-signing keys
+        yet; on an account that has them, the check stops before changing anything.
+        Without --qr, the QR check runs only in the lab.
+
+  cargo run -p lithostroton-sdk-check --features qr -- \\
+      --homeserver https://matrix.example.org --user throwaway --password ... --qr
+";
+
+/// The certificate of the servers this run starts on 127.0.0.1 (the lab, and the QR check's
+/// forwarder), made for the run. Its clients trust it, besides the usual roots.
+static LOCAL_CERT: OnceLock<LocalCert> = OnceLock::new();
+
+struct LocalCert {
+    der: Vec<u8>,
+    pem: String,
+    key_pem: String,
+}
+
+/// The run's certificate for 127.0.0.1, made on first use.
+fn local_cert() -> Result<&'static LocalCert> {
+    if LOCAL_CERT.get().is_none() {
+        let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
+        let _ = LOCAL_CERT.set(LocalCert {
+            der: made.cert.der().to_vec(),
+            pem: made.cert.pem(),
+            key_pem: made.signing_key.serialize_pem(),
+        });
+    }
+    LOCAL_CERT.get().context("no certificate for the run")
+}
+
+/// Serves `app` over https, with the run's certificate, on a listener bound already.
+async fn serve_local(listener: std::net::TcpListener, app: Router) -> Result<()> {
+    let cert = local_cert()?;
+    let tls = axum_server::tls_rustls::RustlsConfig::from_pem(
+        cert.pem.clone().into_bytes(),
+        cert.key_pem.clone().into_bytes(),
+    )
+    .await?;
+    listener.set_nonblocking(true)?;
+    let server = axum_server::from_tcp_rustls(listener, tls)?;
+    tokio::spawn(server.serve(app.into_make_service_with_connect_info::<SocketAddr>()));
+    Ok(())
+}
+
+/// An HTTP client that does not follow redirects and trusts the run's certificate.
 fn http_client() -> Result<reqwest::Client> {
     let mut b = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
-    if let Some(der) = LAB_CERT.get() {
-        b = b.add_root_certificate(reqwest::Certificate::from_der(der)?);
+    if let Some(cert) = LOCAL_CERT.get() {
+        b = b.add_root_certificate(reqwest::Certificate::from_der(&cert.der)?);
     }
     Ok(b.build()?)
 }
-const LAB_USER: &str = "alice";
-const LAB_PASSWORD: &str = "a password for the sdk check";
+
+/// The command line.
+#[derive(Default)]
+struct Args {
+    homeserver: Option<String>,
+    user: Option<String>,
+    password: Option<String>,
+    /// The QR check against a homeserver too.
+    qr: bool,
+    /// The lab, checked as an external homeserver.
+    lab_as_external: bool,
+    help: bool,
+}
+
+impl Args {
+    fn parse(mut args: impl Iterator<Item = String>) -> Result<Args> {
+        let mut parsed = Args::default();
+        while let Some(arg) = args.next() {
+            let mut value = |what: &str| args.next().with_context(|| format!("{arg} needs {what}"));
+            match arg.as_str() {
+                "--homeserver" => parsed.homeserver = Some(value("a URL")?),
+                "--user" => parsed.user = Some(value("a user name")?),
+                "--password" => parsed.password = Some(value("a password")?),
+                "--qr" => parsed.qr = true,
+                "--lab-as-external" => parsed.lab_as_external = true,
+                "-h" | "--help" => parsed.help = true,
+                other => bail!("unknown argument {other}\n\n{USAGE}"),
+            }
+        }
+        if parsed.help {
+            return Ok(parsed);
+        }
+        if parsed.qr && !cfg!(feature = "qr") {
+            bail!(
+                "--qr needs the cargo feature qr: \
+                 cargo run -p lithostroton-sdk-check --features qr -- ... --qr"
+            );
+        }
+        if parsed.lab_as_external && parsed.homeserver.is_some() {
+            bail!("--lab-as-external and --homeserver exclude each other");
+        }
+        Ok(parsed)
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -85,30 +194,36 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let arg = |name: &str| {
-        args.iter()
-            .position(|a| a == name)
-            .and_then(|i| args.get(i + 1).cloned())
+    let args = Args::parse(std::env::args().skip(1))?;
+    if args.help {
+        print!("{USAGE}");
+        return Ok(());
+    }
+    // the lab proper switches its MSC4388 endpoints off for the QR check's MSC4108 runs;
+    // checked as an external homeserver, it is left alone, as a homeserver would be
+    let lab = args.homeserver.is_none() && !args.lab_as_external;
+    let _lab_server = match args.homeserver {
+        None => Some(start_lab(lab).await?),
+        Some(_) => None,
     };
-    let lab = arg("--homeserver").is_none();
-    let (homeserver, user, password) = match arg("--homeserver") {
+    let (homeserver, user, password) = match args.homeserver {
         Some(hs) => (
             hs,
-            arg("--user").context("--user is needed with --homeserver")?,
-            arg("--password").context("--password is needed with --homeserver")?,
+            args.user.context("--user is needed with --homeserver")?,
+            args.password
+                .context("--password is needed with --homeserver")?,
         ),
-        None => {
-            start_lab().await?;
-            (
-                format!("https://{LAB_ADDR}"),
-                LAB_USER.to_owned(),
-                LAB_PASSWORD.to_owned(),
-            )
-        }
+        None => (
+            format!("https://{LAB_ADDR}"),
+            LAB_USER.to_owned(),
+            LAB_PASSWORD.to_owned(),
+        ),
     };
 
     println!("homeserver {homeserver}");
+    if args.lab_as_external {
+        println!("    the lab, checked as an external homeserver");
+    }
     authorization_code_with_matrix_sdk(&homeserver, &user, &password)
         .await
         .context("matrix-sdk: authorization code grant")?;
@@ -122,22 +237,25 @@ async fn main() -> Result<()> {
         .context("oauth2: device authorization grant")?;
     println!("ok  oauth2: register, device grant, whoami, refresh, revoke");
     #[cfg(feature = "qr")]
-    if lab {
-        qr::logins(&homeserver, &user, &password)
+    if lab || args.qr {
+        qr::logins(&homeserver, &user, &password, lab)
             .await
             .context("matrix-sdk: sign-in with a QR code")?;
     } else {
-        println!("--  matrix-sdk: QR login, only in the lab: it gives the account new keys");
+        println!(
+            "--  matrix-sdk: QR login skipped against an external homeserver: it gives the \
+             account new cross-signing keys (--qr runs it, for a throwaway account)"
+        );
     }
-    #[cfg(not(feature = "qr"))]
-    let _ = lab;
     println!("all checks passed");
     Ok(())
 }
 
 // ---- the lab: Lithostroton and the few homeserver endpoints the clients call ----
 
-async fn start_lab() -> Result<()> {
+/// Starts the lab, which serves until the returned Lithostroton is dropped; with
+/// `msc4388_switch`, the QR check can switch its MSC4388 endpoints off.
+async fn start_lab(msc4388_switch: bool) -> Result<Embedded> {
     let host = Arc::new(MemoryHost::new(
         "lab.invalid",
         lithostroton::Clock::system(),
@@ -156,7 +274,13 @@ async fn start_lab() -> Result<()> {
     // the rendezvous of sign-in with a QR code, at its Client-Server API paths
     let rendezvous = oauth.client_router();
     #[cfg(feature = "qr")]
-    let rendezvous = rendezvous.layer(axum::middleware::from_fn(qr::msc4388_switch));
+    let rendezvous = if msc4388_switch {
+        rendezvous.layer(axum::middleware::from_fn(qr::msc4388_switch))
+    } else {
+        rendezvous
+    };
+    #[cfg(not(feature = "qr"))]
+    let _ = msc4388_switch;
     let app = Router::new()
         .nest("/_lithostroton", oauth.router())
         .merge(rendezvous)
@@ -189,26 +313,11 @@ async fn start_lab() -> Result<()> {
             Json(json!({ "errcode": "M_UNRECOGNIZED", "error": "Unrecognized request" })),
         )
     });
-    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
-    let _ = LAB_CERT.set(cert.cert.der().to_vec());
-    let tls = axum_server::tls_rustls::RustlsConfig::from_pem(
-        cert.cert.pem().into_bytes(),
-        cert.signing_key.serialize_pem().into_bytes(),
-    )
-    .await?;
-    let addr: SocketAddr = LAB_ADDR.parse()?;
     // bind first, so that a taken port fails here
     let listener =
-        std::net::TcpListener::bind(addr).with_context(|| format!("binding {LAB_ADDR}"))?;
-    listener.set_nonblocking(true)?;
-    let server = axum_server::from_tcp_rustls(listener, tls)?;
-    tokio::spawn(async move {
-        let _keep = oauth;
-        server
-            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
-            .await
-    });
-    Ok(())
+        std::net::TcpListener::bind(LAB_ADDR).with_context(|| format!("binding {LAB_ADDR}"))?;
+    serve_local(listener, app).await?;
+    Ok(oauth)
 }
 
 /// The user and device of the request's access token.
@@ -450,11 +559,11 @@ fn hidden(html: &str, name: &str, after: Option<&str>) -> Result<String> {
 
 // ---- matrix-sdk ----
 
-/// A matrix-sdk client of `homeserver` that trusts the lab's certificate.
+/// A matrix-sdk client of `homeserver` that trusts the run's certificate.
 async fn sdk_client(homeserver: &str) -> Result<Client> {
     let mut builder = Client::builder().homeserver_url(homeserver);
-    if let Some(der) = LAB_CERT.get() {
-        builder = builder.add_root_certificates(vec![reqwest::Certificate::from_der(der)?]);
+    if let Some(cert) = LOCAL_CERT.get() {
+        builder = builder.add_root_certificates(vec![reqwest::Certificate::from_der(&cert.der)?]);
     }
     Ok(builder.build().await?)
 }

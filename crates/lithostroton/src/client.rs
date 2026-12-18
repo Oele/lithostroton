@@ -599,6 +599,30 @@ mod tests {
         }
     }
 
+    /// Script-carrying schemes are no redirect URI for any client, however they are spelled
+    /// (GHSA-8ww5-r5jp-fv6r was such a URI accepted by another server's registration).
+    #[test]
+    fn script_schemes_are_never_redirect_uris() {
+        for bad in [
+            "javascript:alert(1)",
+            "JavaScript:alert(document.domain)",
+            "javascript://example.com/%0aalert(1)",
+            "vbscript:msgbox(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "blob:https://example.com/1",
+            "file:///etc/passwd",
+        ] {
+            for app in [ApplicationType::Native, ApplicationType::Web] {
+                for lab in [false, true] {
+                    assert!(
+                        check_redirect_uri(bad, app, "example.com", lab).is_err(),
+                        "{bad} as {app:?} (lab: {lab})"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn private_use_scheme_needs_a_dotted_domain() {
         assert!(

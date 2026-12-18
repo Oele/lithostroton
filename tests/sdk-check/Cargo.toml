@@ -6,6 +6,11 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Sign-in with a QR code between two matrix-sdk clients, over MSC4388 and MSC4108: needs the
+# SDK's end-to-end encryption, which takes a while to build
+qr = ["matrix-sdk/e2e-encryption", "matrix-sdk/unstable-msc4388", "dep:futures-util"]
+
 [dependencies]
 lithostroton = { path = "../../crates/lithostroton", features = ["testing"] }
 matrix-sdk = { version = "=0.21.0", default-features = false }
@@ -25,6 +30,7 @@ serde_json.workspace = true
 url.workspace = true
 form_urlencoded.workspace = true
 anyhow = "1"
+futures-util = { version = "0.3", default-features = false, optional = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [lints]

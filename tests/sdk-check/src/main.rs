@@ -4,7 +4,9 @@
 //!   grant and the device authorization grant of RFC 8628, each with a refresh and logout
 //!   (revocation);
 //! - the `oauth2` crate: the device authorization grant with its polling, a refresh, and
-//!   revocation.
+//!   revocation;
+//! - with the cargo feature `qr`, in the lab: sign-in with a QR code between two matrix-sdk
+//!   clients, over the rendezvous of MSC4388 and of MSC4108, both ways round (see `qr.rs`).
 //!
 //! The browser's part (sign in, consent, entering the device's code) is done over HTTP by
 //! this program, as a browser would.
@@ -15,6 +17,7 @@
 //!
 //! ```sh
 //! cargo run -p lithostroton-sdk-check
+//! cargo run -p lithostroton-sdk-check --features qr
 //! cargo run -p lithostroton-sdk-check -- --homeserver https://matrix.example.org --user alice --password ...
 //! ```
 
@@ -49,6 +52,9 @@ use oauth2::{
 use serde_json::{Value, json};
 use url::Url;
 
+#[cfg(feature = "qr")]
+mod qr;
+
 const LAB_ADDR: &str = "127.0.0.1:39401";
 
 /// The lab's certificate (DER), which the clients of this run trust.
@@ -68,10 +74,14 @@ const LAB_PASSWORD: &str = "a password for the sdk check";
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
+    // matrix-sdk logs every error answer, the expected ones too (a device looked up before it
+    // exists): the checks report what fails
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "warn,lithostroton=info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                "warn,lithostroton=info,matrix_sdk::http_client=off,matrix_sdk::event_cache=error"
+                    .into()
+            }),
         )
         .init();
 
@@ -81,6 +91,7 @@ async fn main() -> Result<()> {
             .position(|a| a == name)
             .and_then(|i| args.get(i + 1).cloned())
     };
+    let lab = arg("--homeserver").is_none();
     let (homeserver, user, password) = match arg("--homeserver") {
         Some(hs) => (
             hs,
@@ -110,6 +121,16 @@ async fn main() -> Result<()> {
         .await
         .context("oauth2: device authorization grant")?;
     println!("ok  oauth2: register, device grant, whoami, refresh, revoke");
+    #[cfg(feature = "qr")]
+    if lab {
+        qr::logins(&homeserver, &user, &password)
+            .await
+            .context("matrix-sdk: sign-in with a QR code")?;
+    } else {
+        println!("--  matrix-sdk: QR login, only in the lab: it gives the account new keys");
+    }
+    #[cfg(not(feature = "qr"))]
+    let _ = lab;
     println!("all checks passed");
     Ok(())
 }
@@ -130,11 +151,23 @@ async fn start_lab() -> Result<()> {
     )
     .await?;
     let metadata = oauth.metadata();
+    #[cfg(feature = "qr")]
+    let qr_routes = qr::lab_routes(host.clone());
+    // the rendezvous of sign-in with a QR code, at its Client-Server API paths
+    let rendezvous = oauth.client_router();
+    #[cfg(feature = "qr")]
+    let rendezvous = rendezvous.layer(axum::middleware::from_fn(qr::msc4388_switch));
     let app = Router::new()
         .nest("/_lithostroton", oauth.router())
+        .merge(rendezvous)
         .route(
             "/_matrix/client/versions",
-            get(|| async { Json(json!({ "versions": ["v1.15", "v1.18", "v1.19"] })) }),
+            get(|| async {
+                Json(json!({
+                    "versions": ["v1.15", "v1.18", "v1.19"],
+                    "unstable_features": { "org.matrix.msc4108": true },
+                }))
+            }),
         )
         .route(
             "/_matrix/client/v1/auth_metadata",
@@ -146,14 +179,16 @@ async fn start_lab() -> Result<()> {
         .route(
             "/_matrix/client/v3/account/whoami",
             get(move |headers: HeaderMap| whoami(host.clone(), headers)),
+        );
+    #[cfg(feature = "qr")]
+    let app = app.merge(qr_routes);
+    let app = app.fallback(|uri: axum::http::Uri| async move {
+        eprintln!("lab: no route for {uri}");
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "errcode": "M_UNRECOGNIZED", "error": "Unrecognized request" })),
         )
-        .fallback(|uri: axum::http::Uri| async move {
-            eprintln!("lab: no route for {uri}");
-            (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "errcode": "M_UNRECOGNIZED", "error": "Unrecognized request" })),
-            )
-        });
+    });
     let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
     let _ = LAB_CERT.set(cert.cert.der().to_vec());
     let tls = axum_server::tls_rustls::RustlsConfig::from_pem(
@@ -176,24 +211,33 @@ async fn start_lab() -> Result<()> {
     Ok(())
 }
 
-async fn whoami(host: Arc<MemoryHost>, headers: HeaderMap) -> Response {
-    let token = headers
+/// The user and device of the request's access token.
+fn session(host: &MemoryHost, headers: &HeaderMap) -> Option<(String, String)> {
+    headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    match token.and_then(|t| host.whoami(t)) {
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(|t| host.whoami(t))
+}
+
+fn unknown_token() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "errcode": "M_UNKNOWN_TOKEN",
+            "error": "Unknown access token",
+            "soft_logout": false,
+        })),
+    )
+        .into_response()
+}
+
+async fn whoami(host: Arc<MemoryHost>, headers: HeaderMap) -> Response {
+    match session(&host, &headers) {
         Some((user_id, device_id)) => {
             Json(json!({ "user_id": user_id, "device_id": device_id })).into_response()
         }
-        None => (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({
-                "errcode": "M_UNKNOWN_TOKEN",
-                "error": "Unknown access token",
-                "soft_logout": false,
-            })),
-        )
-            .into_response(),
+        None => unknown_token(),
     }
 }
 
@@ -506,6 +550,17 @@ async fn authorization_code_with_matrix_sdk(
 
 async fn device_code_with_matrix_sdk(homeserver: &str, user: &str, password: &str) -> Result<()> {
     let client = sdk_client(homeserver).await?;
+    sdk_device_code_login(&client, &mut Browser::new()?, user, password).await?;
+    sdk_session(&client, homeserver).await
+}
+
+/// Signs `client` in with the device authorization grant, the user allowing it in `browser`.
+async fn sdk_device_code_login(
+    client: &Client,
+    browser: &mut Browser,
+    user: &str,
+    password: &str,
+) -> Result<()> {
     let registration = sdk_registration(
         "lithostroton sdk device check",
         vec![OAuthGrantType::DeviceCode],
@@ -520,27 +575,25 @@ async fn device_code_with_matrix_sdk(homeserver: &str, user: &str, password: &st
         login.verification_uri()
     );
     let expected_device = login.device_id().to_owned();
-
-    // the user, in a browser, meanwhile
     let complete = login
         .verification_uri_complete()
         .context("no verification_uri_complete")?
         .clone();
-    let (user, password) = (user.to_owned(), password.to_owned());
-    let approval = tokio::spawn(async move {
+    // the user, in a browser, meanwhile
+    let approve = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        Browser::new()?
-            .allow_device(&complete, &user, &password)
-            .await
-    });
-    login.finish().await?;
-    approval.await??;
+        browser.allow_device(&complete, user, password).await
+    };
+    tokio::try_join!(
+        async { login.finish().await.map_err(anyhow::Error::from) },
+        approve
+    )?;
     ensure!(
         client.device_id() == Some(&*expected_device),
         "signed in with device {:?}, not {expected_device}",
         client.device_id()
     );
-    sdk_session(&client, homeserver).await
+    Ok(())
 }
 
 // ---- the oauth2 crate: device authorization grant ----

@@ -19,8 +19,8 @@ use crate::{
     error::OAuthError,
     form::Params,
     http_util::{Csrf, Peer, check_form, see_other},
-    login::{Next, bad_form, host_failed, is_ref, oauth_failed, unavailable},
-    pages::{self, Page, esc, hidden},
+    login::{Next, bad_form, bad_form_back, host_failed, is_ref, oauth_failed, unavailable},
+    pages::{self, Back, Page, esc, hidden},
     scope::{self, MatrixScope},
     session,
     state::AppState,
@@ -128,12 +128,18 @@ fn error_to_client(
     )
 }
 
-fn bad_request_page(state: &AppState, message: &str) -> Response {
+/// The page of an authorization request that cannot be answered to the application, as its
+/// client or redirect URI is not right. There is no page to go back to: the page says what the
+/// user can do.
+fn bad_request_page(state: &AppState, problem: &str) -> Response {
     pages::error(
         state,
         StatusCode::BAD_REQUEST,
         "This sign-in request is not valid",
-        message,
+        &format!(
+            "{problem} Go back to the application and start signing in again. If this keeps \
+             happening, the application has a problem that its developers need to fix."
+        ),
     )
 }
 
@@ -167,10 +173,7 @@ pub(crate) async fn authorize(
     let client = match client::find(&state, client_id).await {
         Ok(Some(c)) => c,
         Ok(None) => {
-            return bad_request_page(
-                &state,
-                "The application is not registered here. Go back to the application and start again.",
-            );
+            return bad_request_page(&state, "The application is not registered here.");
         }
         Err(_) => return unavailable(&state),
     };
@@ -458,12 +461,16 @@ pub(crate) async fn consent_submit(
     let Ok(form) = Params::parse(&body) else {
         return bad_form(&state);
     };
-    if !check_form(&state, &headers, "consent", form.get("csrf")) {
-        return bad_form(&state);
-    }
     let Some(id) = form.get("req").filter(|r| is_ref(r)) else {
         return expired_page(&state);
     };
+    if !check_form(&state, &headers, "consent", form.get("csrf")) {
+        let request = Next::Authorize(id.to_owned());
+        return bad_form_back(
+            &state,
+            Back::to(&state, &request, "Back to the application's request"),
+        );
+    }
     let current = match session::current(&state, &headers).await {
         Ok(Some(c)) => c,
         Ok(None) => return see_other(&Next::Authorize(id.to_owned()).login_path(&state)),

@@ -21,8 +21,10 @@ use crate::{
     form::Params,
     host::{AccountDeactivation, Device, HostError},
     http_util::{Csrf, MONTHS, Peer, SESSION_COOKIE, check_form, civil, see_other, set_cookie},
-    login::{AccountPage, Next, bad_form, host_failed, is_device_ref, unavailable, username_key},
-    pages::{self, FormError, Page, esc, field, form_alert, hidden},
+    login::{
+        AccountPage, Next, bad_form_back, host_failed, is_device_ref, unavailable, username_key,
+    },
+    pages::{self, Back, FormError, Page, esc, field, form_alert, hidden},
     session::{self, Current},
     state::AppState,
 };
@@ -56,12 +58,7 @@ pub(crate) async fn signed_in(
     page: AccountPage,
 ) -> Result<Current, Response> {
     if !state.config.account_management {
-        return Err(pages::error(
-            state,
-            StatusCode::NOT_FOUND,
-            "Not found",
-            "There is nothing here.",
-        ));
+        return Err(pages::not_found(state));
     }
     match session::current(state, headers).await {
         Ok(Some(c)) => Ok(c),
@@ -72,6 +69,12 @@ pub(crate) async fn signed_in(
 
 fn account_path(state: &AppState, page: AccountPage) -> String {
     Next::Account(page).path(state)
+}
+
+/// A form of an account page that was not accepted (it had expired, or is not one of ours),
+/// with a link back to the page.
+fn not_accepted(state: &AppState, page: AccountPage, label: &'static str) -> Response {
+    bad_form_back(state, Back::to(state, &Next::Account(page), label))
 }
 
 /// The links between the account pages, and signing out of them.
@@ -234,11 +237,12 @@ pub(crate) async fn profile_submit(
         Ok(c) => c,
         Err(r) => return r,
     };
+    let back = || not_accepted(&state, AccountPage::Profile, "Back to your profile");
     let Ok(form) = Params::parse(&body) else {
-        return bad_form(&state);
+        return back();
     };
     if !check_form(&state, &headers, "profile", form.get("csrf")) {
-        return bad_form(&state);
+        return back();
     }
     let csrf = Csrf::of(&state, &headers);
     let name = form
@@ -465,14 +469,15 @@ pub(crate) async fn sign_out_submit(
         Ok(c) => c,
         Err(r) => return r,
     };
+    let back = || not_accepted(&state, AccountPage::Sessions, "Back to your sessions");
     let Ok(form) = Params::parse(&body) else {
-        return bad_form(&state);
+        return back();
     };
     if !check_form(&state, &headers, "sign-out", form.get("csrf")) {
-        return bad_form(&state);
+        return back();
     }
     let Some(device_id) = form.get("device_id") else {
-        return bad_form(&state);
+        return back();
     };
     let csrf = Csrf::of(&state, &headers);
     match find_device(&state, &current.user.user_id, device_id).await {
@@ -583,11 +588,12 @@ pub(crate) async fn password_submit(
         Ok(c) => c,
         Err(r) => return r,
     };
+    let back = || not_accepted(&state, AccountPage::Password, "Back to the password form");
     let Ok(form) = Params::parse(&body) else {
-        return bad_form(&state);
+        return back();
     };
     if !check_form(&state, &headers, "password", form.get("csrf")) {
-        return bad_form(&state);
+        return back();
     }
     let csrf = Csrf::of(&state, &headers);
     let sign_out = form.get("sign_out").is_some();
@@ -685,12 +691,7 @@ async fn deactivation_session<'a>(
     headers: &HeaderMap,
 ) -> Result<(&'a dyn AccountDeactivation, Current), Response> {
     let Some(host) = state.host.account_deactivation() else {
-        return Err(pages::error(
-            state,
-            StatusCode::NOT_FOUND,
-            "Not found",
-            "There is nothing here.",
-        ));
+        return Err(pages::not_found(state));
     };
     Ok((
         host,
@@ -751,8 +752,15 @@ pub(crate) async fn deactivate_submit(
         Ok(v) => v,
         Err(r) => return r,
     };
+    let back = || {
+        not_accepted(
+            &state,
+            AccountPage::Deactivate,
+            "Back to the deactivation form",
+        )
+    };
     let Ok(form) = Params::parse(&body) else {
-        return bad_form(&state);
+        return back();
     };
     let user_id = &current.user.user_id;
     if !check_form(
@@ -761,12 +769,12 @@ pub(crate) async fn deactivate_submit(
         &format!("deactivate:{user_id}"),
         form.get("csrf"),
     ) {
-        return bad_form(&state);
+        return back();
     }
     let erase = match form.get("erase") {
         Some("1") => true,
         None => false,
-        Some(_) => return bad_form(&state),
+        Some(_) => return back(),
     };
     match confirm_password(&state, &peer, user_id, form.get("password")).await {
         Ok(()) => {}
@@ -858,11 +866,18 @@ pub(crate) async fn cross_signing_submit(
         Ok(c) => c,
         Err(r) => return r,
     };
+    let back = || {
+        not_accepted(
+            &state,
+            AccountPage::CrossSigning,
+            "Back to the cross-signing reset",
+        )
+    };
     let Ok(form) = Params::parse(&body) else {
-        return bad_form(&state);
+        return back();
     };
     if !check_form(&state, &headers, "cross-signing", form.get("csrf")) {
-        return bad_form(&state);
+        return back();
     }
     let csrf = Csrf::of(&state, &headers);
     match confirm_password(&state, &peer, &current.user.user_id, form.get("password")).await {

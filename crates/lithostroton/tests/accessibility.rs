@@ -10,7 +10,9 @@ use std::collections::{HashMap, HashSet};
 
 use common::*;
 use http::StatusCode;
-use lithostroton::{OidcProvider, RateLimits, RegistrationTerms};
+use lithostroton::{
+    ExternalIdentities, OidcProvider, RateLimit, RateLimits, RegistrationTerms, VerifiedIdentity,
+};
 
 type Attrs = HashMap<String, String>;
 
@@ -155,6 +157,56 @@ fn assert_untouched_by_error(page: &Resp, id: &str) {
     let described = f.get("aria-describedby").cloned().unwrap_or_default();
     assert!(!described.split(' ').any(|d| d == "error"), "{id}: {f:?}");
     assert!(!f.contains_key("aria-invalid"), "{id}: {f:?}");
+}
+
+/// The `href`s of the links in the page's main content.
+fn links(page: &Resp) -> Vec<String> {
+    let main = page.body.find("<main>").expect("a main landmark");
+    tags(&page.body[main..], "a")
+        .into_iter()
+        .filter_map(|a| a.get("href").cloned())
+        .collect()
+}
+
+/// The page says what went wrong and links back to `href`, a path of Lithostroton's own.
+fn assert_back_link(page: &Resp, href: &str) {
+    assert!(href.starts_with(&format!("{PREFIX}/")), "{href}");
+    assert!(page.body.contains("role=\"alert\""), "{}", page.body);
+    assert!(
+        links(page).iter().any(|l| l == href),
+        "no link to {href} in {}",
+        page.body
+    );
+}
+
+/// The error comes right before the form that posts `action` to `path`.
+fn assert_alert_above(page: &Resp, path: &str, action: &str) {
+    let form = page
+        .body
+        .find(&format!(
+            "action=\"{PREFIX}/{path}\"><input type=\"hidden\" name=\"csrf\""
+        ))
+        .and_then(|_| {
+            let needle = format!("name=\"action\" value=\"{action}\"");
+            page.body.find(&needle)
+        })
+        .expect("the form");
+    let alert = page.body.find("id=\"error\"").expect("an alert");
+    let before = &page.body[alert..form];
+    assert_eq!(before.matches("<form").count(), 1, "{}", page.body);
+}
+
+/// The CSRF token of the form that posts to `path`.
+fn csrf_for(page: &Resp, path: &str) -> String {
+    let action = format!("action=\"{PREFIX}/{path}\"");
+    hidden_in(
+        page.body
+            .split(&action)
+            .nth(1)
+            .unwrap_or_else(|| panic!("no form for {path} in {}", page.body)),
+        "csrf",
+    )
+    .unwrap()
 }
 
 fn focused(page: &Resp) -> Vec<String> {
@@ -442,4 +494,671 @@ async fn account_and_device_errors_are_tied_to_the_fields() {
     assert_tied_to_error(&r, "new2", true);
     assert_untouched_by_error(&r, "current");
     assert_eq!(focused(&r), ["new"]);
+}
+
+#[tokio::test]
+async fn email_address_errors_are_tied_to_the_fields_and_keep_the_address() {
+    let lab = full_lab().await;
+    let mut b = lab.browser();
+    let r = b.login("login?next=account", "alice", PASSWORD).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let page = b.get("account/email").await;
+    let csrf = csrf_for(&page, "account/email");
+    let post = async |b: &mut Browser<'_>, fields: &[(&str, &str)]| {
+        let mut fields = fields.to_vec();
+        fields.push(("csrf", &csrf));
+        b.post("account/email", &fields).await
+    };
+
+    // an address that is not one: tied to the address of its form, which keeps it
+    let r = post(
+        &mut b,
+        &[
+            ("action", "send"),
+            ("address", "not an address"),
+            ("current", PASSWORD),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_document(&r, "Email addresses");
+    assert_labelled(&r);
+    assert!(r.body.contains("Enter a valid email address."));
+    assert_tied_to_error(&r, "send-address", true);
+    assert_untouched_by_error(&r, "send-current");
+    assert_untouched_by_error(&r, "verify-address");
+    assert_eq!(field(&r, "send-address")["value"], "not an address");
+    assert!(!field(&r, "verify-address").contains_key("value"));
+    assert_eq!(focused(&r), ["send-address"]);
+    assert_alert_above(&r, "account/email", "send");
+    assert!(!r.body.contains(PASSWORD));
+
+    // a wrong password: tied to the password of its form; the address stays, the code does not
+    let r = post(
+        &mut b,
+        &[
+            ("action", "verify"),
+            ("address", "new@example.org"),
+            ("code", "code-not-sent-back"),
+            ("current", "not the password"),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(r.body.contains("That password is not right."));
+    assert_tied_to_error(&r, "verify-current", true);
+    assert_untouched_by_error(&r, "verify-address");
+    assert_eq!(field(&r, "verify-address")["value"], "new@example.org");
+    assert!(!r.body.contains("code-not-sent-back"));
+    assert!(!r.body.contains("not the password"));
+    assert_eq!(focused(&r), ["verify-current"]);
+    assert_alert_above(&r, "account/email", "verify");
+
+    // a code that cannot be one, and one that does not verify the address
+    let r = post(
+        &mut b,
+        &[
+            ("action", "verify"),
+            ("address", "new@example.org"),
+            ("code", "short"),
+            ("current", PASSWORD),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_tied_to_error(&r, "verify-code", true);
+    assert_untouched_by_error(&r, "verify-address");
+    let wrong = "A".repeat(43);
+    let r = post(
+        &mut b,
+        &[
+            ("action", "verify"),
+            ("address", "new@example.org"),
+            ("code", &wrong),
+            ("current", PASSWORD),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_tied_to_error(&r, "verify-code", true);
+    assert_tied_to_error(&r, "verify-address", true);
+    assert_eq!(focused(&r), ["verify-code"]);
+    assert!(!r.body.contains(&wrong));
+
+    // removing an address with a wrong password keeps it selected
+    for address in ["alice@example.org", "second@example.org"] {
+        let fields = [
+            ("action", "send"),
+            ("address", address),
+            ("current", PASSWORD),
+        ];
+        assert_eq!(post(&mut b, &fields).await.status, StatusCode::OK);
+        let code = lab.host.take_email_code(address).unwrap().code;
+        let fields = [
+            ("action", "verify"),
+            ("address", address),
+            ("code", &code),
+            ("current", PASSWORD),
+        ];
+        assert_eq!(post(&mut b, &fields).await.status, StatusCode::SEE_OTHER);
+    }
+    let r = post(
+        &mut b,
+        &[
+            ("action", "remove"),
+            ("address", "second@example.org"),
+            ("current", "not the password"),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_tied_to_error(&r, "remove-current", true);
+    assert!(
+        r.body
+            .contains("<option selected>second@example.org</option>")
+    );
+    assert!(r.body.contains("<option>alice@example.org</option>"));
+    assert_alert_above(&r, "account/email", "remove");
+
+    // a form that had expired goes back to its page
+    let r = b
+        .post(
+            "account/email",
+            &[
+                ("csrf", "expired"),
+                ("action", "send"),
+                ("address", "new@example.org"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_back_link(&r, &format!("{PREFIX}/account/email"));
+}
+
+#[tokio::test]
+async fn too_many_codes_is_an_error_about_the_form_that_sends_them() {
+    let lab = Lab::with_host(
+        |c| {
+            c.registration = true;
+            c.registration_policy.require_email = true;
+            c.rate_limits = RateLimits::unlimited();
+            c.rate_limits.mail_per_ip = RateLimit::new(1, 60 * MINUTE);
+        },
+        |host| host.enable_account_email(),
+    )
+    .await;
+    let mut b = lab.browser();
+    b.login("login?next=account", "alice", PASSWORD).await;
+    let send = async |b: &mut Browser<'_>, address: &str| {
+        let page = b.get("account/email").await;
+        let fields = [
+            ("csrf", csrf_for(&page, "account/email")),
+            ("action", "send".to_owned()),
+            ("address", address.to_owned()),
+            ("current", PASSWORD.to_owned()),
+        ];
+        let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        b.post("account/email", &fields).await
+    };
+    assert_eq!(send(&mut b, "a@example.org").await.status, StatusCode::OK);
+    let r = send(&mut b, "b@example.org").await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert_document(&r, "Email addresses");
+    assert!(r.body.contains("Wait a few minutes"), "{}", r.body);
+    assert_tied_to_error(&r, "send-address", false);
+    assert_untouched_by_error(&r, "send-current");
+    assert_eq!(field(&r, "send-address")["value"], "b@example.org");
+    assert_eq!(focused(&r), ["send-address"]);
+    assert_alert_above(&r, "account/email", "send");
+
+    // the same for the registration code, on the registration page
+    let mut guest = lab.browser();
+    let page = guest.get("register").await;
+    let r = guest
+        .post(
+            "register/email",
+            &[
+                ("csrf", &csrf_for(&page, "register/email")),
+                ("next", "account"),
+                ("email", "c@example.org"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert_document(&r, "Create an account on example.org");
+    assert_tied_to_error(&r, "send-email", true);
+    assert_eq!(field(&r, "send-email")["value"], "c@example.org");
+    assert_eq!(focused(&r), ["send-email"]);
+}
+
+#[tokio::test]
+async fn registration_email_errors_are_tied_to_the_field_and_keep_the_address() {
+    let lab = full_lab().await;
+    let mut b = lab.browser();
+    let page = b.get("register").await;
+    assert_untouched_by_error(&page, "send-email");
+    let r = b
+        .post(
+            "register/email",
+            &[
+                ("csrf", &csrf_for(&page, "register/email")),
+                ("next", "account"),
+                ("email", "not-an-address"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_document(&r, "Create an account on example.org");
+    assert_labelled(&r);
+    assert!(r.body.contains("Enter a valid email address."));
+    assert_tied_to_error(&r, "send-email", true);
+    assert_untouched_by_error(&r, "username");
+    assert_untouched_by_error(&r, "email");
+    assert_eq!(field(&r, "send-email")["value"], "not-an-address");
+    assert_eq!(field(&r, "email")["value"], "");
+    assert_eq!(focused(&r), ["send-email"]);
+
+    // a form that had expired goes back to the registration of the same request
+    let r = b
+        .post(
+            "register/email",
+            &[
+                ("csrf", "expired"),
+                ("next", "authorize:some-request"),
+                ("email", "bob@example.org"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_back_link(
+        &r,
+        &format!("{PREFIX}/register?next=authorize:some-request"),
+    );
+    // and never anywhere else
+    let r = b
+        .post(
+            "register/email",
+            &[
+                ("csrf", "expired"),
+                ("next", "https://evil.example/"),
+                ("email", "bob@example.org"),
+            ],
+        )
+        .await;
+    assert_back_link(&r, &format!("{PREFIX}/register?next=account"));
+    assert!(!r.body.contains("evil.example"));
+}
+
+#[tokio::test]
+async fn recovery_errors_are_tied_to_the_fields() {
+    let lab = full_lab().await;
+    let mut b = lab.browser();
+    let page = b.get("recover").await;
+    let csrf = csrf_for(&page, "recover");
+    let post = async |b: &mut Browser<'_>, fields: &[(&str, &str)]| {
+        let mut fields = fields.to_vec();
+        fields.push(("csrf", &csrf));
+        b.post("recover", &fields).await
+    };
+
+    let r = post(
+        &mut b,
+        &[("action", "request"), ("address", "nobody at all")],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_document(&r, "Recover your account");
+    assert_labelled(&r);
+    assert!(r.body.contains("Enter a valid email address."));
+    assert_tied_to_error(&r, "recover-address", true);
+    assert_untouched_by_error(&r, "recover-code");
+    assert_eq!(field(&r, "recover-address")["value"], "nobody at all");
+    assert_eq!(focused(&r), ["recover-address"]);
+    assert_alert_above(&r, "recover", "request");
+
+    let reset = |code: &'static str, new2: &'static str| {
+        [
+            ("action", "reset"),
+            ("code", code),
+            ("new", "a new password"),
+            ("new2", new2),
+        ]
+    };
+    let r = post(&mut b, &reset("code-not-sent-back", "another password")).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(r.body.contains("The new passwords are not the same."));
+    assert_tied_to_error(&r, "recover-new", true);
+    assert_tied_to_error(&r, "recover-new2", true);
+    assert_untouched_by_error(&r, "recover-code");
+    assert_untouched_by_error(&r, "recover-address");
+    assert_eq!(focused(&r), ["recover-new"]);
+    assert_alert_above(&r, "recover", "reset");
+    for typed in ["code-not-sent-back", "a new password", "another password"] {
+        assert!(!r.body.contains(typed), "{typed}");
+    }
+
+    let r = post(&mut b, &reset("code-not-sent-back", "a new password")).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(
+        r.body
+            .contains("The recovery code is invalid or has expired.")
+    );
+    assert_tied_to_error(&r, "recover-code", true);
+    assert_untouched_by_error(&r, "recover-new");
+    assert_eq!(focused(&r), ["recover-code"]);
+    assert!(!r.body.contains("code-not-sent-back"));
+
+    let r = b
+        .post(
+            "recover",
+            &[
+                ("csrf", "expired"),
+                ("action", "request"),
+                ("address", "a@example.org"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_back_link(&r, &format!("{PREFIX}/recover"));
+}
+
+#[tokio::test]
+async fn too_many_recovery_attempts_is_an_error_about_the_reset_form() {
+    let lab = Lab::with_host(
+        |c| {
+            c.rate_limits = RateLimits::unlimited();
+            c.rate_limits.password_per_address = RateLimit::new(1, 60 * MINUTE);
+        },
+        |host| host.enable_account_email(),
+    )
+    .await;
+    let mut b = lab.browser();
+    let page = b.get("recover").await;
+    let csrf = csrf_for(&page, "recover");
+    let fields = [
+        ("csrf", csrf.as_str()),
+        ("action", "reset"),
+        ("code", "code-not-sent-back"),
+        ("new", "a new password"),
+        ("new2", "a new password"),
+    ];
+    assert_eq!(
+        b.post("recover", &fields).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    let r = b.post("recover", &fields).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert_document(&r, "Recover your account");
+    assert!(r.body.contains("Too many attempts."), "{}", r.body);
+    // about the whole form: the field the page focuses is described, nothing is marked
+    assert_tied_to_error(&r, "recover-code", false);
+    assert_untouched_by_error(&r, "recover-new");
+    assert_untouched_by_error(&r, "recover-address");
+    assert_eq!(focused(&r), ["recover-code"]);
+    assert_alert_above(&r, "recover", "reset");
+}
+
+/// The lab of [`full_lab`] with alice's account linked to an identity at its provider.
+async fn linked_lab() -> Lab {
+    let lab = full_lab().await;
+    let revision = lab
+        .host
+        .account_revision(&lab.alice)
+        .await
+        .unwrap()
+        .unwrap();
+    let identity = VerifiedIdentity {
+        issuer: "https://id.example.com".into(),
+        subject: "alices-subject".into(),
+        preferred_username: None,
+        name: None,
+        verified_email: None,
+    };
+    assert!(
+        lab.host
+            .link(&lab.alice, &identity, &revision)
+            .await
+            .unwrap()
+    );
+    lab
+}
+
+#[tokio::test]
+async fn external_sign_in_errors_are_tied_to_the_fields() {
+    let lab = linked_lab().await;
+    let mut b = lab.browser();
+    b.login("login?next=account", "alice", PASSWORD).await;
+    let page = b.get("account/identities").await;
+    let csrf = csrf_for(&page, "account/identities");
+    let unlink = async |b: &mut Browser<'_>, subject: &str, password: &str| {
+        b.post(
+            "account/identities",
+            &[
+                ("csrf", &csrf),
+                ("action", "unlink"),
+                ("issuer", "https://id.example.com"),
+                ("subject", subject),
+                ("current", password),
+            ],
+        )
+        .await
+    };
+
+    // a wrong password: tied to the password of the form that disconnects that account
+    let r = unlink(&mut b, "alices-subject", "not the password").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_document(&r, "External sign-in");
+    assert_labelled(&r);
+    assert!(r.body.contains("That password is not right."));
+    assert_tied_to_error(&r, "unlink-0-current", true);
+    assert_untouched_by_error(&r, "link-sso-current");
+    assert_eq!(focused(&r), ["unlink-0-current"]);
+    assert!(!r.body.contains("not the password"));
+
+    // an account that is not linked (or not alice's): an error about the page, which says
+    // nothing of whose it is
+    let r = unlink(&mut b, "someone-elses-subject", PASSWORD).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_document(&r, "External sign-in");
+    assert!(r.body.contains("could not be disconnected"), "{}", r.body);
+    assert!(!r.body.contains("someone-elses-subject"));
+    assert_untouched_by_error(&r, "unlink-0-current");
+    assert!(r.body.contains("alices-subject"));
+
+    // a wrong password when linking another: tied to that provider's form
+    let page = b.get("account/identities").await;
+    let start = csrf_for(&page, "oidc/sso/start");
+    let r = b
+        .post(
+            "oidc/sso/start",
+            &[
+                ("csrf", &start),
+                ("action", "link"),
+                ("next", "account:identities"),
+                ("current", "not the password"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_document(&r, "External sign-in");
+    assert_tied_to_error(&r, "link-sso-current", true);
+    assert_untouched_by_error(&r, "unlink-0-current");
+    assert_eq!(focused(&r), ["link-sso-current"]);
+    assert!(!b.cookies.contains_key("__Host-lithostroton-oidc"));
+
+    // forms that had expired go back to the page
+    let r = unlink(&mut b, "alices-subject", PASSWORD).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    for (path, fields) in [
+        (
+            "account/identities",
+            vec![("csrf", "expired"), ("action", "unlink")],
+        ),
+        (
+            "oidc/sso/start",
+            vec![("csrf", "expired"), ("action", "link")],
+        ),
+    ] {
+        let r = b.post(path, &fields).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{path}: {}", r.body);
+        assert_back_link(&r, &format!("{PREFIX}/account/identities"));
+    }
+    // a sign-in form goes back to the sign-in page of the same request
+    let r = b
+        .post(
+            "oidc/sso/start",
+            &[
+                ("csrf", "expired"),
+                ("action", "login"),
+                ("next", "authorize:some-request"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_back_link(&r, &format!("{PREFIX}/login?next=authorize:some-request"));
+}
+
+#[tokio::test]
+async fn too_many_external_sign_ins_lead_back_to_their_page() {
+    let lab = Lab::with_host(
+        |c| {
+            c.rate_limits = RateLimits::unlimited();
+            c.rate_limits.authorize_per_address = RateLimit::new(1, 60 * MINUTE);
+            c.oidc_providers.push(OidcProvider::new(
+                "sso",
+                "Example SSO",
+                "https://id.example.com",
+                "client",
+                None,
+            ));
+        },
+        |host| host.enable_external_identities(),
+    )
+    .await;
+    let mut b = lab.browser();
+    // an authorization request takes the one request of the limit
+    b.get("oauth2/authorize").await;
+    let page = b.get("login?next=authorize:some-request").await;
+    let r = b
+        .post(
+            "oidc/sso/start",
+            &[
+                ("csrf", &csrf_for(&page, "oidc/sso/start")),
+                ("action", "login"),
+                ("next", "authorize:some-request"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert_document(&r, "Too many requests");
+    assert_back_link(&r, &format!("{PREFIX}/login?next=authorize:some-request"));
+
+    b.login("login?next=account:identities", "alice", PASSWORD)
+        .await;
+    let page = b.get("account/identities").await;
+    let r = b
+        .post(
+            "oidc/sso/start",
+            &[
+                ("csrf", &csrf_for(&page, "oidc/sso/start")),
+                ("action", "link"),
+                ("next", "account:identities"),
+                ("current", PASSWORD),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert_document(&r, "External sign-in");
+    assert!(r.body.contains("Wait a minute"), "{}", r.body);
+    assert!(
+        r.body
+            .contains("<p class=\"alert\" role=\"alert\" id=\"error\">")
+    );
+    assert_untouched_by_error(&r, "link-sso-current");
+}
+
+#[tokio::test]
+async fn expired_forms_lead_back_to_their_page() {
+    let lab = full_lab().await;
+    let mut b = lab.browser();
+    b.login("login?next=account", "alice", PASSWORD).await;
+    for (path, back) in [
+        ("account/profile", "account/profile"),
+        ("account/sign-out", "account/sessions"),
+        ("account/password", "account/password"),
+        ("account/cross-signing", "account/cross-signing"),
+        ("account/deactivate", "account/deactivate"),
+        ("link", "link"),
+    ] {
+        let r = b
+            .post(path, &[("csrf", "expired"), ("code", "BBBBBBBB")])
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{path}: {}", r.body);
+        assert_document(&r, "The form was not accepted");
+        assert_back_link(&r, &format!("{PREFIX}/{back}"));
+    }
+    // a device's code from the form is not put in the link: the form may be another site's
+    let r = b
+        .post("link", &[("csrf", "expired"), ("code", "BBBBBBBB")])
+        .await;
+    assert!(!r.body.contains("BBBB"), "{}", r.body);
+    // signing out goes back to the page it was on
+    let r = b
+        .post("logout", &[("csrf", "expired"), ("next", "account:email")])
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_back_link(&r, &format!("{PREFIX}/account/email"));
+    // consent goes back to the application's request, which is only ever a reference
+    let r = b
+        .post(
+            "consent",
+            &[
+                ("csrf", "expired"),
+                ("req", "some-request"),
+                ("action", "allow"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_back_link(&r, &format!("{PREFIX}/consent?req=some-request"));
+    for odd in ["https://evil.example/", "//evil.example", "../account"] {
+        let r = b
+            .post("consent", &[("csrf", "expired"), ("req", odd)])
+            .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{odd}: {}", r.body);
+        assert!(links(&r).is_empty(), "{odd}: {}", r.body);
+    }
+}
+
+#[tokio::test]
+async fn closed_registration_points_to_sign_in_for_the_same_request() {
+    let lab = Lab::new().await;
+    let mut b = lab.browser();
+    b.get("login").await;
+    let r = b
+        .post(
+            "register",
+            &[("next", "authorize:some-request"), ("username", "bob")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert_document(&r, "Registration is closed");
+    assert_back_link(&r, &format!("{PREFIX}/login?next=authorize:some-request"));
+}
+
+#[tokio::test]
+async fn device_answer_errors_come_back_on_the_code_page() {
+    let lab = Lab::new().await;
+    let mut b = lab.browser();
+    b.login("login?next=account", "alice", PASSWORD).await;
+    let page = b.get("link?code=BBBBBBBB").await;
+    assert_eq!(page.status, StatusCode::NOT_FOUND);
+    let client_id = lab.register_web().await;
+    let d = lab
+        .post_form(
+            "oauth2/device",
+            &[("client_id", &client_id), ("scope", &scope("D"))],
+        )
+        .await
+        .json();
+    let consent = b
+        .get(d["verification_uri_complete"].as_str().unwrap())
+        .await;
+    assert_eq!(consent.status, StatusCode::OK, "{}", consent.body);
+    let csrf = csrf_for(&consent, "link");
+    // a code that waits for no answer (expired, or answered in another tab)
+    let r = b
+        .post(
+            "link",
+            &[("csrf", &csrf), ("code", "BBBBBBBB"), ("action", "allow")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+    assert_document(&r, "Sign in a device");
+    assert!(r.body.contains("Start signing in again on your device"));
+    assert_tied_to_error(&r, "code", true);
+    assert_eq!(field(&r, "code")["value"], "BBBB-BBBB");
+    assert_eq!(focused(&r), ["code"]);
+}
+
+#[tokio::test]
+async fn dead_ends_say_what_to_do() {
+    let lab = full_lab().await;
+    let mut b = lab.browser();
+    let r = b.get("oauth2/authorize?response_type=code").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_document(&r, "This sign-in request is not valid");
+    assert!(
+        r.body
+            .contains("Go back to the application and start signing in again."),
+        "{}",
+        r.body
+    );
+    assert!(links(&r).is_empty(), "{}", r.body);
+    let r = b.get("consent?req=gone").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+    assert!(r.body.contains("Go back to the application"), "{}", r.body);
+    let r = b.get("no/such/page").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+    assert!(r.body.contains("Check the address"), "{}", r.body);
 }

@@ -21,8 +21,8 @@ use crate::{
     form::{Params, is_form},
     host::Tokens,
     http_util::{Csrf, Peer, check_form, see_other},
-    login::{Next, bad_form, host_failed, unavailable},
-    pages::{self, FormError, Page, esc, field, form_alert, hidden},
+    login::{Next, bad_form_back, host_failed, unavailable},
+    pages::{self, Back, FormError, Page, esc, field, form_alert, hidden},
     scope, session,
     state::{AppState, Poll},
     token::{authenticate_client, start_session},
@@ -365,12 +365,7 @@ pub(crate) async fn link_form(
     Query(q): Query<LinkQuery>,
 ) -> Response {
     if !state.config.device_authorization {
-        return pages::error(
-            &state,
-            StatusCode::NOT_FOUND,
-            "Not found",
-            "There is nothing here.",
-        );
+        return pages::not_found(&state);
     }
     let Some(typed) = q.code.filter(|c| !c.is_empty() && c.len() <= 64) else {
         return code_entry_page(&state, None, None).render(&state);
@@ -478,44 +473,52 @@ pub(crate) async fn link_submit(
     body: Bytes,
 ) -> Response {
     if !state.config.device_authorization {
-        return pages::error(
-            &state,
-            StatusCode::NOT_FOUND,
-            "Not found",
-            "There is nothing here.",
-        );
+        return pages::not_found(&state);
     }
+    // back to the page that takes the code: the form's code is not put in a link, as the
+    // form may be another site's
+    let entry = || Back::path(&state, "link", "Back to Sign in a device");
     let Ok(form) = Params::parse(&body) else {
-        return bad_form(&state);
+        return bad_form_back(&state, entry());
     };
     if !check_form(&state, &headers, "link", form.get("csrf")) {
-        return bad_form(&state);
+        return bad_form_back(&state, entry());
     }
     let Some(code) = form.get("code").and_then(normalize_user_code) else {
-        return bad_form(&state);
+        return bad_form_back(&state, entry());
     };
     let current = match session::current(&state, &headers).await {
         Ok(Some(c)) => c,
         Ok(None) => return see_other(&Next::Link(code).login_path(&state)),
         Err(_) => return unavailable(&state),
     };
-    // the same limit as on the code page: a signed-in user could guess codes here too
+    // The same limit as on the code page: a signed-in user could guess codes here too. Its
+    // errors are the code page's, which comes back with the code.
+    let shown = display_user_code(&code);
     if state.limits.user_code.peek(&peer.0).is_err() {
-        return pages::error(
+        return code_entry_page(
             &state,
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many codes tried",
-            "Wait a minute and try again.",
-        );
+            Some(&shown),
+            Some(FormError::form(
+                "Too many codes tried. Wait a minute and try again.",
+            )),
+        )
+        .status(StatusCode::TOO_MANY_REQUESTS)
+        .render(&state);
     }
     let gone = || {
         state.limits.user_code.charge(&peer.0);
-        pages::error(
+        code_entry_page(
             &state,
-            StatusCode::NOT_FOUND,
-            "This code has expired",
-            "Start signing in again on your device.",
+            Some(&shown),
+            Some(FormError::about(
+                &["code"],
+                "This code has expired, or it was already answered. Start signing in again on \
+                 your device, then enter the new code it shows.",
+            )),
         )
+        .status(StatusCode::NOT_FOUND)
+        .render(&state)
     };
     let (key, read) = match pending_grant(&state, &code).await {
         Ok(Some(g)) => g,

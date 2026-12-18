@@ -506,6 +506,39 @@ async fn unlink(
         .await
 }
 
+/// The page of a callback that is not completed: HTML that loads nothing and sends no
+/// referrer, as its URL may hold a code, with a link back to where the flow started if that
+/// is known (`back`).
+fn assert_callback_page(r: &Resp, back: Option<&str>) {
+    assert!(
+        r.header("content-type")
+            .is_some_and(|t| t.starts_with("text/html")),
+        "{:?}",
+        r.headers
+    );
+    assert!(r.body.contains("<title>Error: "), "{}", r.body);
+    assert!(r.body.contains("role=\"alert\""), "{}", r.body);
+    assert!(!r.body.contains("stylesheet"), "{}", r.body);
+    assert!(
+        r.body
+            .contains("<meta name=\"referrer\" content=\"no-referrer\">"),
+        "{}",
+        r.body
+    );
+    assert_eq!(r.header("referrer-policy").as_deref(), Some("no-referrer"));
+    match back {
+        Some(href) => {
+            assert!(href.starts_with(&format!("{PREFIX}/")), "{href}");
+            assert!(
+                r.body.contains(&format!("<a href=\"{href}\">")),
+                "no link to {href} in {}",
+                r.body
+            );
+        }
+        None => assert!(!r.body.contains("<a "), "{}", r.body),
+    }
+}
+
 async fn signs_in(lab: &Lab) -> StatusCode {
     let mut browser = lab.browser();
     let callback = begin(&mut browser, "login", "login").await;
@@ -520,6 +553,8 @@ async fn external_identity_must_be_linked_before_it_signs_in() {
     let first = begin(&mut browser, "login", "login").await;
     let unlinked = browser.get(&first).await;
     assert_eq!(unlinked.status, StatusCode::FORBIDDEN, "{}", unlinked.body);
+    // back to the sign-in page the flow started from, to sign in with the password
+    assert_callback_page(&unlinked, Some(&format!("{PREFIX}/login?next=account")));
     assert_eq!(browser.get("account/").await.status, StatusCode::SEE_OTHER);
 
     let r = browser.login("login", "alice", PASSWORD).await;
@@ -536,7 +571,10 @@ async fn external_identity_must_be_linked_before_it_signs_in() {
     let mut tab = lab.browser();
     tab.cookies = browser.cookies.clone();
     tab.cookies.remove(FLOW_COOKIE);
-    assert_eq!(tab.get(&callback).await.status, StatusCode::BAD_REQUEST);
+    let r = tab.get(&callback).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // no flow of this browser: there is no telling where it started
+    assert_callback_page(&r, None);
     assert_eq!(owner(&lab, &p, SUBJECT).await, None);
     let linked = browser.get(&callback).await;
     assert_eq!(linked.status, StatusCode::SEE_OTHER, "{}", linked.body);
@@ -711,6 +749,9 @@ async fn a_forced_login_needs_a_fresh_authentication_upstream() {
     // without auth_time, the provider did not say it authenticated the user again
     let r = browser.get(&callback).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    // back to the sign-in page of the same authorization request
+    assert!(login.starts_with(&format!("{PREFIX}/login?next=authorize:")));
+    assert_callback_page(&r, Some(&login));
     assert!(!browser.cookies.contains_key(SESSION_COOKIE));
     p.defect(Defect::None);
     let callback = begin(&mut browser, &login, "login").await;
@@ -741,9 +782,12 @@ async fn a_callback_with_an_error_or_another_issuer_is_refused() {
         ))
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_callback_page(&r, Some(&format!("{PREFIX}/login?next=account")));
     // the error ended the flow
     browser.cookies.insert(FLOW_COOKIE.into(), flow);
-    assert_eq!(browser.get(&callback).await.status, StatusCode::BAD_REQUEST);
+    let r = browser.get(&callback).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_callback_page(&r, None);
 
     let callback = begin(&mut browser, "login", "login").await;
     let flow = browser.cookies[FLOW_COOKIE].clone();
@@ -785,6 +829,16 @@ async fn a_link_needs_the_password_and_a_csrf_token() {
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    // the identities page again, the error tied to the password of the provider's form
+    assert!(r.body.contains("<h1>External sign-in</h1>"), "{}", r.body);
+    assert!(
+        r.body.contains(
+            "id=\"link-lab-current\" name=\"current\" autocomplete=\"current-password\" \
+             required aria-describedby=\"error\" aria-invalid=\"true\" autofocus>"
+        ),
+        "{}",
+        r.body
+    );
     let page = browser.get("account/identities").await;
     let form = page
         .body
@@ -841,12 +895,23 @@ async fn an_unlink_needs_the_password_and_removes_only_ones_own_link() {
     let csrf = hidden_in(form, "csrf").unwrap();
     let r = unlink(&mut browser, &csrf, &p, SUBJECT, "not the password").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(
+        r.body.contains(
+            "id=\"unlink-0-current\" name=\"current\" autocomplete=\"current-password\" \
+             required aria-describedby=\"error\" aria-invalid=\"true\" autofocus>"
+        ),
+        "{}",
+        r.body
+    );
     assert_eq!(
         owner(&lab, &p, SUBJECT).await.as_deref(),
         Some(lab.alice.as_str())
     );
     let r = unlink(&mut browser, &csrf, &p, "bob-subject", PASSWORD).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    // the same answer as for a link that is gone: nothing about bob's
+    assert!(r.body.contains("could not be disconnected"), "{}", r.body);
+    assert!(!r.body.contains("bob"), "{}", r.body);
     assert_eq!(
         owner(&lab, &p, "bob-subject").await.as_deref(),
         Some(bob.as_str())
@@ -875,6 +940,8 @@ async fn a_link_fails_for_another_user_or_after_a_password_change() {
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     let r = browser.get(&callback).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let identities = format!("{PREFIX}/account/identities");
+    assert_callback_page(&r, Some(&identities));
     assert_eq!(owner(&lab, &p, SUBJECT).await, None);
 
     // alice's password changes while her link is at the provider
@@ -887,6 +954,7 @@ async fn a_link_fails_for_another_user_or_after_a_password_change() {
         .unwrap();
     let r = browser.get(&callback).await;
     assert!(r.status.is_client_error(), "{}: {}", r.status, r.body);
+    assert_callback_page(&r, Some(&identities));
     assert_eq!(owner(&lab, &p, SUBJECT).await, None);
     assert!(lab.host.linked(&lab.alice).await.unwrap().is_empty());
     assert!(lab.host.linked(&bob).await.unwrap().is_empty());

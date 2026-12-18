@@ -66,7 +66,21 @@ async fn registration_requires_a_single_use_proof_from_the_browser() {
             )
             .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        // the challenge again, to solve anew, with what went wrong
+        assert!(
+            r.body
+                .contains("<title>Error: Complete the registration check · example.org</title>"),
+            "{}",
+            r.body
+        );
+        assert!(r.body.contains("role=\"alert\""), "{}", r.body);
+        assert!(r.body.contains("public-widget-key"), "{}", r.body);
     }
+    // a check that was not solved is not "a form not accepted" either
+    let r = browser.post("register/captcha", &[("csrf", &csrf)]).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.contains("was not completed"), "{}", r.body);
+    assert!(r.body.contains("public-widget-key"), "{}", r.body);
     let complete = [("csrf", csrf.as_str()), ("cf-turnstile-response", "good")];
     let r = browser.post("register/captcha", &complete).await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);

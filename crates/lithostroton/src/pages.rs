@@ -4,7 +4,7 @@
 use axum::response::{IntoResponse, Response};
 use http::{HeaderValue, StatusCode, header};
 
-use crate::{client::Client, http_util::page_csp, state::AppState};
+use crate::{client::Client, http_util::page_csp, login::Next, state::AppState};
 
 /// Escapes text for HTML element content and quoted attribute values.
 pub(crate) fn esc(s: &str) -> String {
@@ -29,6 +29,9 @@ pub(crate) struct Page {
     pub body: String,
     /// The page's form answers with a redirect to a client (no `form-action 'self'`).
     pub forms_redirect_out: bool,
+    /// The page's URL holds a secret, such as an authorization code: the page loads no
+    /// stylesheet and sends no referrer, so that the URL goes nowhere else.
+    pub url_holds_secret: bool,
     pub cookies: Vec<HeaderValue>,
 }
 
@@ -39,6 +42,7 @@ impl Page {
             title: title.into(),
             body,
             forms_redirect_out: false,
+            url_holds_secret: false,
             cookies: Vec::new(),
         }
     }
@@ -57,19 +61,28 @@ impl Page {
         // A page that answers with an error says so first in its title, which a screen reader
         // reads when the page loads.
         let failed = self.status.is_client_error() || self.status.is_server_error();
+        let (referrer, stylesheet) = if self.url_holds_secret {
+            ("no-referrer", String::new())
+        } else {
+            (
+                crate::http_util::REFERRER_POLICY,
+                format!(
+                    "<link rel=\"stylesheet\" href=\"{}\">\n",
+                    esc(&state.path("assets/style.css"))
+                ),
+            )
+        };
         let html = format!(
             "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
              <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
              <meta name=\"referrer\" content=\"{referrer}\">\n\
              <title>{error}{title} · {server}</title>\n\
-             <link rel=\"stylesheet\" href=\"{css}\">\n</head>\n<body>\n\
+             {stylesheet}</head>\n<body>\n\
              <header><p class=\"server\">{server}</p></header>\n\
              <main>\n<h1>{title}</h1>\n{body}\n</main>\n</body>\n</html>\n",
             error = if failed { "Error: " } else { "" },
             title = esc(&self.title),
             server = esc(&state.config.server_name),
-            css = esc(&state.path("assets/style.css")),
-            referrer = crate::http_util::REFERRER_POLICY,
             body = self.body,
         );
         let mut resp = (self.status, html).into_response();
@@ -89,11 +102,99 @@ impl Page {
     }
 }
 
-/// A page that says something went wrong, with nowhere to go.
+/// A link back to where the user can try again. It always leads to a path of Lithostroton's
+/// own, made from a fixed path or a [`Next`] (a checked reference to a request or page), never
+/// from a URL in the request: it cannot be made to lead anywhere else.
+#[derive(Clone)]
+pub(crate) struct Back {
+    href: String,
+    label: &'static str,
+}
+
+impl Back {
+    /// A fixed path below the issuer, such as `recover`.
+    pub fn path(state: &AppState, path: &'static str, label: &'static str) -> Back {
+        Back {
+            href: state.path(path),
+            label,
+        }
+    }
+
+    /// The page `next` leads to.
+    pub fn to(state: &AppState, next: &Next, label: &'static str) -> Back {
+        Back {
+            href: next.path(state),
+            label,
+        }
+    }
+
+    /// The sign-in page that comes back to `next`, such as an authorization request.
+    pub fn login(state: &AppState, next: &Next, label: &'static str) -> Back {
+        Back {
+            href: next.login_path(state),
+            label,
+        }
+    }
+
+    /// The registration page that comes back to `next`.
+    pub fn register(state: &AppState, next: &Next, label: &'static str) -> Back {
+        Back {
+            href: next.register_path(state),
+            label,
+        }
+    }
+
+    fn html(&self) -> String {
+        format!(
+            "<p><a href=\"{}\">{}</a></p>\n",
+            esc(&self.href),
+            esc(self.label)
+        )
+    }
+}
+
+/// The page of something that went wrong: the message, and the link back if there is one.
+pub(crate) fn error_page(title: &str, message: &str, back: Option<Back>) -> Page {
+    Page::new(
+        title,
+        format!(
+            "<p role=\"alert\">{}</p>\n{}",
+            esc(message),
+            back.map(|b| b.html()).unwrap_or_default()
+        ),
+    )
+}
+
+/// A page that says something went wrong, with nowhere to go: for what has no page to go back
+/// to, such as an application's request that is not valid. The message says what to do.
 pub(crate) fn error(state: &AppState, status: StatusCode, title: &str, message: &str) -> Response {
-    Page::new(title, format!("<p role=\"alert\">{}</p>", esc(message)))
+    error_page(title, message, None)
         .status(status)
         .render(state)
+}
+
+/// A page that says something went wrong, with a link back to where the user can try again.
+pub(crate) fn error_back(
+    state: &AppState,
+    status: StatusCode,
+    title: &str,
+    message: &str,
+    back: Back,
+) -> Response {
+    error_page(title, message, Some(back))
+        .status(status)
+        .render(state)
+}
+
+/// The page of a path with nothing behind it, or of a feature this server does not offer.
+pub(crate) fn not_found(state: &AppState) -> Response {
+    error(
+        state,
+        StatusCode::NOT_FOUND,
+        "Not found",
+        "There is nothing at this address. Check the address, or go back to the page or \
+         application you came from.",
+    )
 }
 
 /// A hidden form field.

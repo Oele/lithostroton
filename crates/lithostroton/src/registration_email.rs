@@ -10,8 +10,8 @@ use crate::{
     form::Params,
     host::HostError,
     http_util::{Csrf, Peer, check_form},
-    login::{Next, bad_form, unavailable},
-    pages::{self, FormError, Page, esc, field, hidden},
+    login::{Next, bad_form_back, register_mail_refused, unavailable},
+    pages::{self, Back, FormError, Page, esc, field, hidden},
     state::AppState,
     store::StoreError,
 };
@@ -25,8 +25,18 @@ fn key(state: &AppState, csrf: &Csrf, address: &str) -> String {
     )
 }
 
-/// The mail request is a separate form: it sends no password or registration token.
-pub(crate) fn fields(state: &AppState, csrf: &Csrf, next: &Next) -> String {
+/// The IDs of the fields of the mail request form that its refusals are about.
+pub(crate) const SEND_FIELDS: &[&str] = &["send-email"];
+
+/// The mail request is a separate form: it sends no password or registration token. After it
+/// was refused, its address comes back as it was typed.
+pub(crate) fn fields(
+    state: &AppState,
+    csrf: &Csrf,
+    next: &Next,
+    error: Option<FormError>,
+    address: Option<&str>,
+) -> String {
     if !state.config.registration_policy.requires_email() {
         return String::new();
     }
@@ -34,11 +44,13 @@ pub(crate) fn fields(state: &AppState, csrf: &Csrf, next: &Next) -> String {
         "<h2>Verify your email address</h2>\n\
         <form method=\"post\" action=\"{}\">{}{}\n\
         <label for=\"send-email\">Email address</label>\n\
-        <input type=\"email\" id=\"send-email\" name=\"email\" autocomplete=\"email\" required>\n\
+        <input type=\"email\" id=\"send-email\" name=\"email\" value=\"{}\" autocomplete=\"email\" required{}>\n\
         <div class=\"actions\"><button type=\"submit\">Send registration code</button></div></form>\n",
         esc(&state.path("register/email")),
         hidden("csrf", &csrf.token(state, "register_email")),
-        hidden("next", &next.encode())
+        hidden("next", &next.encode()),
+        esc(address.unwrap_or("")),
+        field(error, "send-email", None, false),
     )
 }
 
@@ -110,39 +122,41 @@ pub(crate) async fn send(
     body: Bytes,
 ) -> Response {
     if !state.config.registration || !state.config.registration_policy.requires_email() {
-        return pages::error(
-            &state,
-            StatusCode::NOT_FOUND,
-            "Not found",
-            "There is nothing here.",
-        );
+        return pages::not_found(&state);
     }
     let Some(mail) = state.host.account_email() else {
         return unavailable(&state);
     };
     let Ok(form) = Params::parse(&body) else {
-        return bad_form(&state);
+        return bad_form_back(
+            &state,
+            Back::register(&state, &Next::ACCOUNT, "Back to registration"),
+        );
     };
-    if !check_form(&state, &headers, "register_email", form.get("csrf")) {
-        return bad_form(&state);
-    }
     let next = Next::parse(form.get("next"));
+    if !check_form(&state, &headers, "register_email", form.get("csrf")) {
+        return bad_form_back(
+            &state,
+            Back::register(&state, &next, "Back to registration"),
+        );
+    }
     if let Some(r) = crate::captcha::gate(&state, &headers, &next).await {
         return r;
     }
+    let refuse = |message: &str, status: StatusCode| {
+        let csrf = Csrf::of(&state, &headers);
+        register_mail_refused(&state, &csrf, &next, form.get("email"), message, status)
+    };
     let address = match eligible_address(&state, &form) {
         Ok(address) => address,
-        Err(HostError::Refused(reason)) => {
-            return pages::error(&state, StatusCode::BAD_REQUEST, "Check the form", &reason);
-        }
+        Err(HostError::Refused(reason)) => return refuse(&reason, StatusCode::BAD_REQUEST),
         Err(_) => return unavailable(&state),
     };
     if !allow_mail(&state, &peer, &address, MailPurpose::Registration) {
-        return pages::error(
-            &state,
+        return refuse(
+            "Too many registration codes were requested. Wait a few minutes before requesting \
+             another.",
             StatusCode::TOO_MANY_REQUESTS,
-            "Too many requests",
-            "Wait a few minutes before requesting another registration code.",
         );
     }
     let code = EmailCode::new(&state, "register");

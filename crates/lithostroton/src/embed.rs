@@ -356,10 +356,5 @@ async fn style() -> Response {
 }
 
 async fn not_found(State(state): State<AppState>) -> Response {
-    pages::error(
-        &state,
-        StatusCode::NOT_FOUND,
-        "Not found",
-        "There is nothing here.",
-    )
+    pages::not_found(&state)
 }

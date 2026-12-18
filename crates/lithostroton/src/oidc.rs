@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use axum::{
     body::Bytes,
     extract::{Path, RawQuery, State},
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use serde::{Deserialize, Serialize};
@@ -16,9 +16,9 @@ use crate::{
     HostError, OidcProvider, User, VerifiedIdentity, account, crypto,
     form::Params,
     http_util::{CSRF_COOKIE, Csrf, Peer, SESSION_COOKIE, check_form, cookie, see_other},
-    login::{AccountPage, Next, bad_form, is_ref, unavailable},
-    pages::{self, esc, hidden},
-    session,
+    login::{AccountPage, Next, bad_form, bad_form_back, is_ref, unavailable},
+    pages::{self, Back, FormError, esc, field, form_alert, hidden},
+    session::{self, Current},
     state::AppState,
 };
 
@@ -100,7 +100,15 @@ pub(crate) fn enabled(state: &AppState) -> bool {
     !state.config.oidc_providers.is_empty() && state.host.external_identities().is_some()
 }
 
-pub(crate) fn provider_forms(state: &AppState, csrf: &Csrf, next: &Next, link: bool) -> String {
+/// The forms that sign in with each provider, or with `link` link an account at it after
+/// confirming the Matrix password; `error` is the page's error, for those password fields.
+pub(crate) fn provider_forms(
+    state: &AppState,
+    csrf: &Csrf,
+    next: &Next,
+    link: bool,
+    error: Option<FormError>,
+) -> String {
     if !enabled(state) {
         return String::new();
     }
@@ -127,7 +135,7 @@ pub(crate) fn provider_forms(state: &AppState, csrf: &Csrf, next: &Next, link: b
             // below a password field, the button keeps the distance of the other forms' buttons
             let (password, button) = if link {
                 (
-                    password_field(&format!("link-{}", p.id)),
+                    password_field(&format!("link-{}", p.id), error),
                     format!("<div class=\"actions\">{button}</div>"),
                 )
             } else {
@@ -141,23 +149,33 @@ pub(crate) fn provider_forms(state: &AppState, csrf: &Csrf, next: &Next, link: b
         .collect()
 }
 
-/// The Matrix password field of a form, with an ID of its own: `<form>-current`.
-fn password_field(form: &str) -> String {
-    let id = esc(&format!("{form}-current"));
+/// The Matrix password field of a form, with an ID of its own: `<form>-current`, tied to the
+/// page's error if that is about it.
+fn password_field(form: &str, error: Option<FormError>) -> String {
+    let id = format!("{form}-current");
     format!(
         "<label for=\"{id}\">Current Matrix password</label>\n\
          <input type=\"password\" id=\"{id}\" name=\"current\" autocomplete=\"current-password\" \
-         required>\n"
+         required{attrs}>\n",
+        attrs = field(error, &id, None, false),
+        id = esc(&id),
     )
 }
 
-fn missing(state: &AppState) -> Response {
-    pages::error(
+/// The link back to the identities page.
+fn identities_back(state: &AppState) -> Back {
+    Back::to(
         state,
-        StatusCode::NOT_FOUND,
-        "Not found",
-        "There is nothing here.",
+        &Next::Account(AccountPage::Identities),
+        "Back to External sign-in",
     )
+}
+
+/// Why the Matrix password of a form was not confirmed: a message for the form, or the
+/// response to send instead.
+enum Unconfirmed {
+    Message(&'static str),
+    Response(Box<Response>),
 }
 
 async fn confirm(
@@ -166,39 +184,34 @@ async fn confirm(
     peer: &Peer,
     user_id: &str,
     form: &Params,
-) -> Result<String, Box<Response>> {
+) -> Result<String, Unconfirmed> {
     let revision = match host.account_revision(user_id).await {
         Ok(Some(v)) => v,
-        Ok(None) => return Err(Box::new(bad_form(state))),
-        Err(_) => return Err(Box::new(unavailable(state))),
+        Ok(None) => {
+            return Err(Unconfirmed::Response(Box::new(bad_form_back(
+                state,
+                identities_back(state),
+            ))));
+        }
+        Err(_) => return Err(Unconfirmed::Response(Box::new(unavailable(state)))),
     };
     match account::confirm_password(state, peer, user_id, form.get("current")).await {
         Ok(()) => Ok(revision),
-        Err(Ok(message)) => Err(Box::new(pages::error(
-            state,
-            StatusCode::BAD_REQUEST,
-            "Confirm your password",
-            message,
-        ))),
-        Err(Err(_)) => Err(Box::new(unavailable(state))),
+        Err(Ok(message)) => Err(Unconfirmed::Message(message)),
+        Err(Err(_)) => Err(Unconfirmed::Response(Box::new(unavailable(state)))),
     }
 }
 
-/// GET /account/identities
-pub(crate) async fn identities(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let Some(host) = state.host.external_identities() else {
-        return missing(&state);
-    };
-    let current = match account::signed_in(&state, &headers, AccountPage::Identities).await {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    let csrf = Csrf::of(&state, &headers);
-    let links = match host.linked(&current.user.user_id).await {
-        Ok(links) => links,
-        Err(_) => return unavailable(&state),
-    };
-    let mut body = String::new();
+/// The identities page: the linked accounts, each with a form that disconnects it, and the
+/// forms that link one. With the error of a refused form, if there is one.
+fn identities_page(
+    state: &AppState,
+    csrf: &Csrf,
+    current: &Current,
+    links: Vec<(String, String)>,
+    error: Option<FormError>,
+) -> pages::Page {
+    let mut body = form_alert(error);
     if links.is_empty() {
         body.push_str("<p>You have no linked external accounts.</p>\n");
     }
@@ -213,18 +226,80 @@ pub(crate) async fn identities(State(state): State<AppState>, headers: HeaderMap
         body.push_str(&format!("<form method=\"post\" action=\"{}\"><p>{} &middot; {}</p>\n\
             {}{}{}{}{}<div class=\"actions\"><button type=\"submit\">Disconnect this account</button></div></form>\n",
             esc(&state.path("account/identities")), esc(label), esc(&subject),
-            hidden("csrf", &csrf.token(&state, "oidc_unlink")), hidden("action","unlink"),
-            hidden("issuer",&issuer), hidden("subject",&subject), password_field(&format!("unlink-{n}"))));
+            hidden("csrf", &csrf.token(state, "oidc_unlink")), hidden("action","unlink"),
+            hidden("issuer",&issuer), hidden("subject",&subject), password_field(&format!("unlink-{n}"), error)));
     }
     body.push_str(&provider_forms(
-        &state,
-        &csrf,
+        state,
+        csrf,
         &Next::Account(AccountPage::Identities),
         true,
+        error,
     ));
-    let mut page = account::page(&state, &csrf, &current, "External sign-in", body);
-    page.forms_redirect_out = enabled(&state);
-    page.render(&state)
+    let mut page = account::page(state, csrf, current, "External sign-in", body);
+    page.forms_redirect_out = enabled(state);
+    page
+}
+
+/// GET /account/identities
+pub(crate) async fn identities(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(host) = state.host.external_identities() else {
+        return pages::not_found(&state);
+    };
+    let current = match account::signed_in(&state, &headers, AccountPage::Identities).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let csrf = Csrf::of(&state, &headers);
+    let links = match host.linked(&current.user.user_id).await {
+        Ok(links) => links,
+        Err(_) => return unavailable(&state),
+    };
+    identities_page(&state, &csrf, &current, links, None).render(&state)
+}
+
+/// What a refused form of the identities page was about.
+enum Refusal<'a> {
+    /// The password of the form that disconnects this issuer's subject.
+    Unlink { issuer: &'a str, subject: &'a str },
+    /// The password of the form that links an account at the provider with this ID.
+    Link(&'a str),
+    /// The whole page.
+    Page,
+}
+
+/// The identities page again after a refused form, with `message` tied to what it is about.
+async fn identities_refused(
+    state: &AppState,
+    host: &dyn ExternalIdentities,
+    headers: &HeaderMap,
+    current: &Current,
+    refusal: Refusal<'_>,
+    message: &str,
+    status: StatusCode,
+) -> Response {
+    let links = match host.linked(&current.user.user_id).await {
+        Ok(links) => links,
+        Err(_) => return unavailable(state),
+    };
+    // the form's password field, by the place of its link on the page, or the provider's ID
+    let field = match refusal {
+        Refusal::Unlink { issuer, subject } => links
+            .iter()
+            .position(|(i, s)| i == issuer && s == subject)
+            .map(|n| format!("unlink-{n}-current")),
+        Refusal::Link(provider) => Some(format!("link-{provider}-current")),
+        Refusal::Page => None,
+    };
+    let fields = field.as_deref().map(|f| [f]);
+    let error = match &fields {
+        Some(fields) => FormError::about(fields, message),
+        None => FormError::form(message),
+    };
+    let csrf = Csrf::of(state, headers);
+    identities_page(state, &csrf, current, links, Some(error))
+        .status(status)
+        .render(state)
 }
 
 /// POST /account/identities
@@ -235,31 +310,57 @@ pub(crate) async fn unlink(
     body: Bytes,
 ) -> Response {
     let Some(host) = state.host.external_identities() else {
-        return missing(&state);
+        return pages::not_found(&state);
     };
     let current = match account::signed_in(&state, &headers, AccountPage::Identities).await {
         Ok(c) => c,
         Err(r) => return r,
     };
     let Ok(form) = Params::parse(&body) else {
-        return bad_form(&state);
+        return bad_form_back(&state, identities_back(&state));
     };
     if !check_form(&state, &headers, "oidc_unlink", form.get("csrf"))
         || form.get("action") != Some("unlink")
     {
-        return bad_form(&state);
+        return bad_form_back(&state, identities_back(&state));
     }
     let (Some(issuer), Some(subject)) = (form.get("issuer"), form.get("subject")) else {
-        return bad_form(&state);
+        return bad_form_back(&state, identities_back(&state));
     };
     let user_id = &current.user.user_id;
     let revision = match confirm(&state, host, &peer, user_id, &form).await {
         Ok(v) => v,
-        Err(r) => return *r,
+        Err(Unconfirmed::Message(message)) => {
+            let refusal = Refusal::Unlink { issuer, subject };
+            return identities_refused(
+                &state,
+                host,
+                &headers,
+                &current,
+                refusal,
+                message,
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        }
+        Err(Unconfirmed::Response(r)) => return *r,
     };
     match host.unlink(user_id, issuer, subject, &revision).await {
         Ok(true) => see_other(&state.path("account/identities")),
-        Ok(false) => bad_form(&state),
+        // the same for a link that is gone and one that was never this account's
+        Ok(false) => {
+            identities_refused(
+                &state,
+                host,
+                &headers,
+                &current,
+                Refusal::Page,
+                "That external account could not be disconnected. It may be disconnected \
+                 already: check the list and try again.",
+                StatusCode::BAD_REQUEST,
+            )
+            .await
+        }
         Err(_) => unavailable(&state),
     }
 }
@@ -305,17 +406,25 @@ pub(crate) async fn start(
 ) -> Response {
     let (Some(host), Some(provider)) = (state.host.external_identities(), provider(&state, &id))
     else {
-        return missing(&state);
+        return pages::not_found(&state);
     };
     let Ok(form) = Params::parse(&body) else {
         return bad_form(&state);
     };
-    let intent = match form.get("action") {
-        Some("login") if check_form(&state, &headers, "oidc_login", form.get("csrf")) => {
+    let next = Next::parse(form.get("next"));
+    // a refused form goes back to its page: the identities page for a link, else the sign-in
+    // page, which keeps the authorization request it was for
+    let back = || match form.get("action") {
+        Some("link") => identities_back(&state),
+        _ => Back::login(&state, &next, "Back to sign-in"),
+    };
+    let (intent, current) = match form.get("action") {
+        Some("login") if check_form(&state, &headers, "oidc_login", form.get("csrf")) => (
             Intent::Login {
-                next: Next::parse(form.get("next")).encode(),
-            }
-        }
+                next: next.encode(),
+            },
+            None,
+        ),
         Some("link") if check_form(&state, &headers, "oidc_link", form.get("csrf")) => {
             let current = match account::signed_in(&state, &headers, AccountPage::Identities).await
             {
@@ -323,31 +432,47 @@ pub(crate) async fn start(
                 Err(r) => return r,
             };
             let Some(session_id) = cookie(&headers, SESSION_COOKIE) else {
-                return bad_form(&state);
+                return bad_form_back(&state, back());
             };
-            let user_id = current.user.user_id;
+            let user_id = current.user.user_id.clone();
             let revision = match confirm(&state, host, &peer, &user_id, &form).await {
                 Ok(v) => v,
-                Err(r) => return *r,
+                Err(Unconfirmed::Message(message)) => {
+                    return identities_refused(
+                        &state,
+                        host,
+                        &headers,
+                        &current,
+                        Refusal::Link(&id),
+                        message,
+                        StatusCode::BAD_REQUEST,
+                    )
+                    .await;
+                }
+                Err(Unconfirmed::Response(r)) => return *r,
             };
-            Intent::Link {
+            let intent = Intent::Link {
                 user_id,
                 session_key: crypto::secret_key(&session_id),
                 revision,
-            }
+            };
+            (intent, Some(current))
         }
-        _ => return bad_form(&state),
+        _ => return bad_form_back(&state, back()),
     };
     if state.limits.authorize.check(&peer.0).is_err() {
-        return pages::error(
-            &state,
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many requests",
-            "Wait a minute and try again.",
-        );
+        const WAIT: &str = "Too many requests. Wait a minute and try again.";
+        let status = StatusCode::TOO_MANY_REQUESTS;
+        return match &current {
+            Some(current) => {
+                identities_refused(&state, host, &headers, current, Refusal::Page, WAIT, status)
+                    .await
+            }
+            None => pages::error_back(&state, status, "Too many requests", WAIT, back()),
+        };
     }
     let Some(csrf) = our_cookie(&headers, CSRF_COOKIE) else {
-        return bad_form(&state);
+        return bad_form_back(&state, back());
     };
     let browser = Browser {
         csrf,
@@ -363,7 +488,15 @@ pub(crate) async fn start(
             if let Some(req) = next.authorization_request() {
                 match crate::authorize::requires_login(&state, req).await {
                     Ok(Some(force)) => force,
-                    Ok(None) => return bad_form(&state),
+                    // nothing to go back to here: the application starts a new request
+                    Ok(None) => {
+                        return pages::error(
+                            &state,
+                            StatusCode::BAD_REQUEST,
+                            "This sign-in request has expired",
+                            "Go back to the application and start signing in again.",
+                        );
+                    }
                     Err(_) => return unavailable(&state),
                 }
             } else {
@@ -414,12 +547,32 @@ pub(crate) async fn start(
     }
 }
 
-const EXPIRED: &str =
-    "This sign-in request has expired or is invalid. Start again from the sign-in page.";
+/// The page of a callback that is not completed. The callback's URL may hold a code: the page
+/// loads no stylesheet and sends no referrer. `back` is where the flow started, once it is
+/// known.
+fn callback_error(
+    state: &AppState,
+    status: StatusCode,
+    title: &str,
+    message: &str,
+    back: Option<Back>,
+) -> Response {
+    let mut page = pages::error_page(title, message, back).status(status);
+    page.url_holds_secret = true;
+    page.render(state)
+}
 
-fn callback_error(status: StatusCode, text: &'static str) -> Response {
-    // The callback URL may contain a code: an error response fetches no stylesheet.
-    (status, text).into_response()
+/// A callback of no flow this browser started (or one that is over): there is no telling
+/// where it began.
+fn unknown_flow(state: &AppState) -> Response {
+    callback_error(
+        state,
+        StatusCode::BAD_REQUEST,
+        "This sign-in has expired",
+        "This sign-in request has expired or is not valid. Go back to the application or page \
+         where you started, and try again.",
+        None,
+    )
 }
 
 /// GET /oidc/{provider}/callback
@@ -445,19 +598,12 @@ pub(crate) async fn callback(
 async fn complete(state: &AppState, id: &str, headers: &HeaderMap, query: &str) -> Response {
     let (Some(host), Some(provider)) = (state.host.external_identities(), provider(state, id))
     else {
-        return callback_error(StatusCode::BAD_REQUEST, EXPIRED);
+        return unknown_flow(state);
     };
     // the provider's ID is the operator's; the reasons are ours
     let invalid = |reason: &'static str| {
         tracing::warn!(provider = %id, reason, "external sign-in refused");
-        callback_error(StatusCode::BAD_REQUEST, EXPIRED)
-    };
-    let failed = |reason: &'static str| {
-        tracing::warn!(provider = %id, reason, "external sign-in failed");
-        callback_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Sign-in is temporarily unavailable.",
-        )
+        unknown_flow(state)
     };
     if query.len() > 8192 {
         return invalid("query too long");
@@ -479,22 +625,77 @@ async fn complete(state: &AppState, id: &str, headers: &HeaderMap, query: &str) 
     let pending = match state.store.take::<Pending>(KIND, &derive(b"store")).await {
         Ok(Some(p)) => p,
         Ok(None) => return invalid("no such flow for this browser"),
-        Err(_) => return failed("store error"),
+        Err(_) => {
+            tracing::warn!(provider = %id, reason = "store error", "external sign-in failed");
+            return callback_error(
+                state,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Sign-in is temporarily unavailable",
+                "The server could not complete this. Try again in a moment.",
+                None,
+            );
+        }
+    };
+    // From here the flow is known, and the page goes back to where it started: the sign-in
+    // page with the request it was for, or the identities page.
+    let (title, again, origin) = match &pending.intent {
+        Intent::Login { next } => (
+            "Sign-in was not completed",
+            "Start again from the sign-in page.",
+            Back::login(state, &Next::parse(Some(next)), "Back to sign-in"),
+        ),
+        Intent::Link { .. } => (
+            "The account was not linked",
+            "Start again from the External sign-in page of your account.",
+            identities_back(state),
+        ),
+    };
+    let back = || Some(origin.clone());
+    let rejected = || {
+        callback_error(
+            state,
+            StatusCode::BAD_REQUEST,
+            title,
+            &format!(
+                "The answer of the identity provider was refused, or it came too late. {again}"
+            ),
+            back(),
+        )
+    };
+    let refused = |reason: &'static str| {
+        tracing::warn!(provider = %id, reason, "external sign-in refused");
+        rejected()
+    };
+    let failed = |reason: &'static str| {
+        tracing::warn!(provider = %id, reason, "external sign-in failed");
+        callback_error(
+            state,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Sign-in is temporarily unavailable",
+            "The server could not complete this. Try again in a moment.",
+            back(),
+        )
     };
     if let Some(error) = params.get("error") {
         // an error code is ASCII without spaces (RFC 6749 section 4.1.2.1)
         let error = if is_ref(error) { error } else { "malformed" };
         tracing::warn!(provider = %id, error, "the identity provider returned an error");
-        return callback_error(StatusCode::BAD_REQUEST, EXPIRED);
+        return callback_error(
+            state,
+            StatusCode::BAD_REQUEST,
+            title,
+            &format!("The identity provider did not confirm who you are. {again}"),
+            back(),
+        );
     }
     if pending.issuer != provider.issuer {
-        return invalid("provider's issuer changed");
+        return refused("provider's issuer changed");
     }
     if params.get("iss").is_some_and(|iss| iss != pending.issuer) {
-        return invalid("iss parameter mismatch");
+        return refused("iss parameter mismatch");
     }
     let Some(code) = params.get("code") else {
-        return invalid("no code");
+        return refused("no code");
     };
     let callback = state.url(&format!("oidc/{id}/callback"));
     // the provider logs why an exchange or ID token failed
@@ -510,8 +711,8 @@ async fn complete(state: &AppState, id: &str, headers: &HeaderMap, query: &str) 
         .await
     {
         Ok(identity) if identity.issuer == pending.issuer => identity,
-        Ok(_) => return invalid("ID token issuer mismatch"),
-        Err(_) => return callback_error(StatusCode::BAD_REQUEST, EXPIRED),
+        Ok(_) => return refused("ID token issuer mismatch"),
+        Err(_) => return rejected(),
     };
     match pending.intent {
         Intent::Link {
@@ -520,18 +721,18 @@ async fn complete(state: &AppState, id: &str, headers: &HeaderMap, query: &str) 
             revision,
         } => {
             let Some(session_id) = cookie(headers, SESSION_COOKIE) else {
-                return invalid("link without a browser session");
+                return refused("link without a browser session");
             };
             if !crypto::ct_eq(
                 crypto::secret_key(&session_id).as_bytes(),
                 session_key.as_bytes(),
             ) || !state.config.account_management
             {
-                return invalid("link from another browser session");
+                return refused("link from another browser session");
             }
             match session::current(state, headers).await {
                 Ok(Some(c)) if c.user.user_id == user_id => {}
-                Ok(_) => return invalid("link for a user no longer signed in"),
+                Ok(_) => return refused("link for a user no longer signed in"),
                 Err(_) => return failed("session error"),
             }
             match host.link(&user_id, &identity, &revision).await {
@@ -547,8 +748,14 @@ async fn complete(state: &AppState, id: &str, headers: &HeaderMap, query: &str) 
                         "external identity not linked"
                     );
                     callback_error(
+                        state,
                         StatusCode::CONFLICT,
-                        "This identity could not be linked to your account.",
+                        title,
+                        &format!(
+                            "This identity could not be linked to your account. {again} If it \
+                             fails again, the identity may be linked to another account."
+                        ),
+                        back(),
                     )
                 }
                 Err(_) => failed("homeserver error"),
@@ -560,8 +767,12 @@ async fn complete(state: &AppState, id: &str, headers: &HeaderMap, query: &str) 
                 Ok(None) => {
                     tracing::info!(provider = %id, "sign-in with an identity that is not linked");
                     return callback_error(
+                        state,
                         StatusCode::FORBIDDEN,
-                        "This identity is not linked to an active account. Sign in with your password to link it.",
+                        "This identity is not linked",
+                        "This identity is not linked to an active account. Sign in with your \
+                         password, then link it on the External sign-in page of your account.",
+                        back(),
                     );
                 }
                 Err(_) => return failed("homeserver error"),

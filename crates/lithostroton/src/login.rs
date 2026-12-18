@@ -18,7 +18,7 @@ use crate::{
     form::Params,
     host::{Availability, HostError, NewUser},
     http_util::{Csrf, Peer, check_form, see_other},
-    pages::{self, FormError, Page, alert, esc, field, form_alert, hidden},
+    pages::{self, Back, FormError, Page, alert, esc, field, form_alert, hidden},
     session,
     state::AppState,
 };
@@ -227,7 +227,7 @@ fn login_page(
          required{password_attrs}>\n\
          <div class=\"actions\"><button type=\"submit\">Sign in</button></div>\n</form>\n\
          <p class=\"note\">Your username is the part of your Matrix ID between @ and :{server}.</p>\n{recovery}{register}{external}",
-        external = crate::oidc::provider_forms(state, csrf, next, false),
+        external = crate::oidc::provider_forms(state, csrf, next, false, None),
         alert = form_alert(error),
         username_attrs = field(error, "username", None, true),
         password_attrs = field(error, "password", None, false),
@@ -426,10 +426,13 @@ pub(crate) async fn logout(
     let Ok(form) = Params::parse(&body) else {
         return bad_form(&state);
     };
-    if !check_form(&state, &headers, "logout", form.get("csrf")) {
-        return bad_form(&state);
-    }
     let next = Next::parse(form.get("next"));
+    if !check_form(&state, &headers, "logout", form.get("csrf")) {
+        return bad_form_back(
+            &state,
+            Back::to(&state, &next, "Back to the page you were on"),
+        );
+    }
     match session::end(&state, &headers).await {
         Ok(cookie) => {
             let mut resp = see_other(&next.login_path(&state));
@@ -446,6 +449,8 @@ pub(crate) async fn logout(
 struct Typed<'a> {
     username: Option<&'a str>,
     email: Option<&'a str>,
+    /// The address of the separate form that sends the email code.
+    send_email: Option<&'a str>,
 }
 
 fn register_page(
@@ -467,7 +472,7 @@ fn register_page(
     } else {
         (String::new(), None)
     };
-    let mail_form = crate::registration_email::fields(state, csrf, next);
+    let mail_form = crate::registration_email::fields(state, csrf, next, error, typed.send_email);
     // below the form that sends the email code, a heading of its own ends that form's section
     let heading = if mail_form.is_empty() {
         ""
@@ -525,6 +530,26 @@ pub(crate) async fn register_form(
     register_page(&state, &csrf, &next, Typed::default(), None).render(&state)
 }
 
+/// The registration page again after its form that sends the email code was refused: the
+/// error is about that form's address field, which keeps what was typed.
+pub(crate) fn register_mail_refused(
+    state: &AppState,
+    csrf: &Csrf,
+    next: &Next,
+    address: Option<&str>,
+    message: &str,
+    status: StatusCode,
+) -> Response {
+    let typed = Typed {
+        send_email: address,
+        ..Typed::default()
+    };
+    let error = FormError::about(crate::registration_email::SEND_FIELDS, message);
+    register_page(state, csrf, next, typed, Some(error))
+        .status(status)
+        .render(state)
+}
+
 /// `POST /register`
 pub(crate) async fn register_submit(
     State(state): State<AppState>,
@@ -532,16 +557,24 @@ pub(crate) async fn register_submit(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let form = Params::parse(&body);
     if !state.config.registration {
-        return pages::error(
+        let next = form
+            .as_ref()
+            .map_or(Next::ACCOUNT, |f| Next::parse(f.get("next")));
+        return pages::error_back(
             &state,
             StatusCode::FORBIDDEN,
             "Registration is closed",
-            "This server does not take new accounts here.",
+            "This server does not take new accounts here. If you have an account, sign in.",
+            Back::login(&state, &next, "Sign in"),
         );
     }
-    let Ok(form) = Params::parse(&body) else {
-        return bad_form(&state);
+    let Ok(form) = form else {
+        return bad_form_back(
+            &state,
+            Back::register(&state, &Next::ACCOUNT, "Back to registration"),
+        );
     };
     let next = Next::parse(form.get("next"));
     let csrf = Csrf::of(&state, &headers);
@@ -549,6 +582,7 @@ pub(crate) async fn register_submit(
     let typed = Typed {
         username,
         email: form.get("email"),
+        send_email: None,
     };
     let refuse = |error: FormError, status: StatusCode| {
         register_page(&state, &csrf, &next, typed, Some(error))
@@ -696,12 +730,25 @@ pub(crate) async fn register_submit(
     }
 }
 
+/// A form that was not accepted: one that had expired (its CSRF token is not the browser's),
+/// or that no page of ours sends. For a form whose page is known, [`bad_form_back`].
 pub(crate) fn bad_form(state: &AppState) -> Response {
     pages::error(
         state,
         StatusCode::BAD_REQUEST,
         "Something went wrong",
         "The form was not accepted. Go back, reload the page and try again.",
+    )
+}
+
+/// A form that was not accepted, with a link back to its page to try again.
+pub(crate) fn bad_form_back(state: &AppState, back: Back) -> Response {
+    pages::error_back(
+        state,
+        StatusCode::BAD_REQUEST,
+        "The form was not accepted",
+        "The form may have expired. Open it again and try once more.",
+        back,
     )
 }
 

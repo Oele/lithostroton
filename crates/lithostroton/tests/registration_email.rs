@@ -120,6 +120,92 @@ async fn latest_code_binds_one_new_account_to_the_requesting_browser_and_mailbox
 }
 
 #[tokio::test]
+async fn the_code_step_holds_the_address_the_code_went_to() {
+    const QUOTED: &str = "o'brien&co@example.net";
+    const QUOTED_HTML: &str = "o&#39;brien&amp;co@example.net";
+    let lab = lab().await;
+    let mut browser = lab.browser();
+    let page = browser.get("register").await;
+    let sent = browser
+        .submit(&page, "register/email", "", &[("email", QUOTED)])
+        .await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.body);
+    assert!(
+        sent.body.contains(&format!(
+            "Check the inbox of <strong>{QUOTED_HTML}</strong>"
+        )),
+        "{}",
+        sent.body
+    );
+    // both the form that sends a code and the account form hold the address
+    assert_eq!(
+        sent.body
+            .matches(&format!("value=\"{QUOTED_HTML}\""))
+            .count(),
+        2,
+        "{}",
+        sent.body
+    );
+    assert!(!sent.body.contains("o'brien"), "{}", sent.body);
+    let code = lab.host.take_email_code(QUOTED).expect("mail").code;
+    let r = browser
+        .submit(
+            &sent,
+            "register",
+            "",
+            &[
+                ("username", "bob"),
+                ("email_code", &code),
+                ("password", PASSWORD),
+                ("password2", PASSWORD),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(r.location(), format!("{PREFIX}/account/"));
+    assert_eq!(
+        lab.host
+            .account_email()
+            .expect("email")
+            .verified_user(QUOTED)
+            .await
+            .expect("owner")
+            .as_deref(),
+        Some("@bob:example.org")
+    );
+}
+
+#[tokio::test]
+async fn another_code_needs_no_address_typed_and_only_the_latest_works() {
+    let lab = lab().await;
+    let mut browser = lab.browser();
+    let page = browser.get("register").await;
+    let first = browser
+        .submit(&page, "register/email", "", &[("email", ADDRESS)])
+        .await;
+    let old = lab.host.take_email_code(ADDRESS).expect("first mail").code;
+    let again = browser.submit(&first, "register/email", "", &[]).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    let code = lab.host.take_email_code(ADDRESS).expect("second mail").code;
+    let typed = |code| {
+        [
+            ("username", "bob"),
+            ("email_code", code),
+            ("password", PASSWORD),
+            ("password2", PASSWORD),
+        ]
+    };
+    let r = browser
+        .submit(&again, "register", "", &typed(old.as_str()))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let r = browser
+        .submit(&again, "register", "", &typed(code.as_str()))
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+}
+
+#[tokio::test]
 async fn email_and_password_policies_also_apply_after_registration() {
     let lab = lab().await;
     let mut browser = lab.browser();

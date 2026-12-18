@@ -10,8 +10,8 @@ use crate::{
     form::Params,
     host::HostError,
     http_util::{Csrf, Peer, check_form},
-    login::{Next, bad_form_back, register_mail_refused, unavailable},
-    pages::{self, Back, FormError, Page, esc, field, hidden},
+    login::{Next, bad_form_back, register_after_code, register_mail_refused, unavailable},
+    pages::{self, Back, FormError, esc, field, hidden},
     state::AppState,
     store::StoreError,
 };
@@ -28,20 +28,60 @@ fn key(state: &AppState, csrf: &Csrf, address: &str) -> String {
 /// The IDs of the fields of the mail request form that its refusals are about.
 pub(crate) const SEND_FIELDS: &[&str] = &["send-email"];
 
-/// The mail request is a separate form: it sends no password or registration token. After it
-/// was refused, its address comes back as it was typed.
+/// The form that sends the email code, as the registration page shows it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum SendEmail<'a> {
+    /// As new: no code was asked for on this page.
+    #[default]
+    Empty,
+    /// Refused: it keeps the address as it was typed, which the page's error is about.
+    Refused(Option<&'a str>),
+    /// A code went to this address: the account form holds it too, so that the user enters
+    /// only the code with the rest of the account, and the page says where the code went.
+    Sent(&'a str),
+}
+
+impl<'a> SendEmail<'a> {
+    /// The address a code just went to.
+    pub(crate) fn sent_to(self) -> Option<&'a str> {
+        match self {
+            SendEmail::Sent(address) => Some(address),
+            SendEmail::Empty | SendEmail::Refused(_) => None,
+        }
+    }
+}
+
+/// The ID of the message that says where the registration code went.
+const SENT: &str = "email-sent";
+
+/// The mail request is a separate form: it sends no password or registration token. It holds
+/// the address a code went to, to send another code or change it, or after it was refused, the
+/// address as it was typed.
 pub(crate) fn fields(
     state: &AppState,
     csrf: &Csrf,
     next: &Next,
     error: Option<FormError>,
-    address: Option<&str>,
+    send: SendEmail,
 ) -> String {
     if !state.config.registration_policy.requires_email() {
         return String::new();
     }
+    let (address, sent) = match send {
+        SendEmail::Empty => (None, String::new()),
+        SendEmail::Refused(typed) => (typed, String::new()),
+        SendEmail::Sent(address) => (
+            Some(address),
+            format!(
+                "<p role=\"status\" id=\"{SENT}\">Check the inbox of <strong>{}</strong> for a \
+                 registration code, and enter it below in this browser. If you ask for another \
+                 code, use the most recent one.</p>\n",
+                esc(address)
+            ),
+        ),
+    };
     format!(
-        "<h2>Verify your email address</h2>\n\
+        "<h2>Verify your email address</h2>\n{sent}\
         <form method=\"post\" action=\"{}\">{}{}\n\
         <label for=\"send-email\">Email address</label>\n\
         <input type=\"email\" id=\"send-email\" name=\"email\" value=\"{}\" autocomplete=\"email\" required{}>\n\
@@ -54,9 +94,16 @@ pub(crate) fn fields(
     )
 }
 
-/// Fields belonging to the account creation form: the address, as the user sent it before if
-/// the form comes back with an error, and the code, which is not sent back.
-pub(crate) fn inputs(state: &AppState, error: Option<FormError>, address: Option<&str>) -> String {
+/// Fields belonging to the account creation form: the address, as the user sent it before
+/// (with the form that sent a code, or with this form when it comes back with an error), and
+/// the code, which is not sent back. `sent` says that a code just went to `address`: the
+/// code field is then described by the message that says so.
+pub(crate) fn inputs(
+    state: &AppState,
+    error: Option<FormError>,
+    address: Option<&str>,
+    sent: bool,
+) -> String {
     if !state.config.registration_policy.requires_email() {
         return String::new();
     }
@@ -69,7 +116,7 @@ pub(crate) fn inputs(state: &AppState, error: Option<FormError>, address: Option
          autocapitalize=\"none\" spellcheck=\"false\" required{}>\n",
         esc(address.unwrap_or("")),
         field(error, "email", None, false),
-        field(error, "email-code", None, false),
+        field(error, "email-code", sent.then_some(SENT), false),
     )
 }
 
@@ -173,11 +220,8 @@ pub(crate) async fn send(
     {
         return unavailable(&state);
     }
-    let body = format!(
-        "<p>Check your inbox, then <a href=\"{}\">continue registration</a> in this browser. Use the most recent code.</p>",
-        esc(&next.register_path(&state))
-    );
-    Page::new("Verify your email address", body).render(&state)
+    // the next step, filled in: no address in a URL, and none to type again
+    register_after_code(&state, &csrf, &next, &address)
 }
 
 /// Consume a proof only after the other registration fields have passed validation.

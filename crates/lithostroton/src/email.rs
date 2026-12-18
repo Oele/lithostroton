@@ -226,25 +226,62 @@ impl Refused<'_> {
         let here = refused.is_some_and(|r| r.form == form);
         field(refused.map(|r| r.error), id, None, here && first)
     }
+}
 
-    /// The address typed in the refused form `form`, as a `value` attribute.
-    fn value(refused: Option<Self>, form: &str) -> String {
-        refused
-            .filter(|r| r.form == form)
-            .and_then(|r| r.address)
+/// What a page of several forms says about the form just sent: a code went to the address
+/// typed in it (for recovery: if that address can recover an account), or it was refused.
+/// The address travels only in this answer to the form, never in a URL.
+#[derive(Clone, Copy)]
+enum Answer<'a> {
+    Sent(&'a str),
+    Refused(Refused<'a>),
+}
+
+impl<'a> Answer<'a> {
+    fn sent_to(self) -> Option<&'a str> {
+        match self {
+            Answer::Sent(address) => Some(address),
+            Answer::Refused(_) => None,
+        }
+    }
+
+    fn refused(self) -> Option<Refused<'a>> {
+        match self {
+            Answer::Sent(_) => None,
+            Answer::Refused(refused) => Some(refused),
+        }
+    }
+
+    /// The address the address field of the form `form` holds, as a `value` attribute: after a
+    /// code was sent, the address it went to, so that the forms that send and use a code need
+    /// it typed no more; after a form was refused, what was typed in it.
+    fn value(answer: Option<Self>, form: &str) -> String {
+        let address = match answer {
+            Some(Answer::Sent(address)) => Some(address),
+            Some(Answer::Refused(r)) if r.form == form => r.address,
+            _ => None,
+        };
+        address
             .map(|a| format!(" value=\"{}\"", esc(a)))
             .unwrap_or_default()
     }
 }
 
-/// The email addresses page, with the error of a refused form if there is one.
+/// The ID of the message that says where a verification code went.
+const VERIFY_SENT: &str = "verify-sent";
+
+/// The email addresses page: after a code was sent, the send and verify forms hold its
+/// address and the code field is focused and described by where the code went; after a
+/// refused form, its error.
 fn address_page(
     state: &AppState,
     csrf: &Csrf,
     current: &Current,
     addresses: &[String],
-    refused: Option<Refused>,
+    answer: Option<Answer>,
 ) -> Page {
+    let refused = answer.and_then(Answer::refused);
+    let sent_to = answer.and_then(Answer::sent_to);
     let path = esc(&state.path("account/email"));
     let token = hidden("csrf", &csrf.token(state, "account_email"));
     let alert = |form: &str| Refused::alert_for(refused, form);
@@ -265,10 +302,19 @@ fn address_page(
             "<label for=\"{form}-address\">Email address</label>\n\
              <input type=\"email\" id=\"{form}-address\" name=\"address\"{} autocomplete=\"email\" \
              required{}>\n",
-            Refused::value(refused, form),
+            Answer::value(answer, form),
             attrs(form, "address", true)
         )
     };
+    let sent = sent_to
+        .map(|a| {
+            format!(
+                "<p role=\"status\" id=\"{VERIFY_SENT}\">Check the inbox of <strong>{}</strong> \
+                 for a verification code, and enter it below.</p>\n",
+                esc(a)
+            )
+        })
+        .unwrap_or_default();
     let remove = if addresses.is_empty() {
         // a refused removal of the last address, removed meanwhile, still shows its error
         format!(
@@ -306,7 +352,7 @@ fn address_page(
          <h2>Add an address</h2><p>A verified address lets you sign in and recover your account.</p>\n\
          {send_alert}<form method=\"post\" action=\"{path}\">{token}{send}{send_address}{send_password}\
          <div class=\"actions\"><button type=\"submit\">Send verification code</button></div></form>\n\
-         <h2>Verify an address</h2>{verify_alert}<form method=\"post\" action=\"{path}\">{token}{verify}{verify_address}\
+         <h2>Verify an address</h2>{verify_alert}{sent}<form method=\"post\" action=\"{path}\">{token}{verify}{verify_address}\
          <label for=\"verify-code\">Verification code</label>\n\
          <input type=\"text\" id=\"verify-code\" name=\"code\" autocomplete=\"one-time-code\" \
          autocapitalize=\"none\" spellcheck=\"false\" required{code_attrs}>\n\
@@ -318,7 +364,10 @@ fn address_page(
         verify_alert = alert("verify"),
         verify = hidden("action", "verify"),
         verify_address = address("verify"),
-        code_attrs = attrs("verify", "code", false),
+        code_attrs = match sent_to {
+            Some(_) => field(None, "verify-code", Some(VERIFY_SENT), true),
+            None => attrs("verify", "code", false),
+        },
         verify_password = password("verify"),
     );
     account::page(state, csrf, current, "Email addresses", body)
@@ -341,13 +390,14 @@ pub(crate) async fn address_form(State(state): State<AppState>, headers: HeaderM
     address_page(&state, &csrf, &current, &addresses, None).render(&state)
 }
 
-/// The email addresses page again, after a refused form.
-async fn address_refused(
+/// The email addresses page again, after a form: the next step after a code was sent, or the
+/// refused form.
+async fn address_answered(
     state: &AppState,
     mail: &dyn AccountEmail,
     headers: &HeaderMap,
     current: &Current,
-    refused: Refused<'_>,
+    answer: Answer<'_>,
     status: StatusCode,
 ) -> Response {
     let addresses = match mail.addresses(&current.user.user_id).await {
@@ -355,7 +405,7 @@ async fn address_refused(
         Err(_) => return unavailable(state),
     };
     let csrf = Csrf::of(state, headers);
-    address_page(state, &csrf, current, &addresses, Some(refused))
+    address_page(state, &csrf, current, &addresses, Some(answer))
         .status(status)
         .render(state)
 }
@@ -406,7 +456,15 @@ pub(crate) async fn address_submit(
             address: form.get("address"),
             error,
         };
-        address_refused(&state, mail, &headers, &current, refused, status).await
+        address_answered(
+            &state,
+            mail,
+            &headers,
+            &current,
+            Answer::Refused(refused),
+            status,
+        )
+        .await
     };
     let Some(address) = form.get("address").and_then(normalize_address) else {
         return refuse(
@@ -452,11 +510,9 @@ pub(crate) async fn address_submit(
             {
                 return unavailable(&state);
             }
-            let body = format!(
-                "<p>Check your inbox, then enter the code on the <a href=\"{}\">email addresses page</a>.</p>",
-                esc(&state.path("account/email"))
-            );
-            Page::new("Verify your address", body).render(&state)
+            // the next step, filled in: no address in a URL, and none to type again
+            let sent = Answer::Sent(&address);
+            address_answered(&state, mail, &headers, &current, sent, StatusCode::OK).await
         }
         "verify" => {
             let Some(digest) = proof_digest(&form) else {
@@ -494,19 +550,29 @@ pub(crate) async fn address_submit(
 /// The intro of the recovery page.
 const RECOVERY_INTRO: &str = "Enter an email address you verified on your account.";
 
-/// The recovery forms (`request` and `reset`), below `message`; `sent` says that it tells of a
-/// code sent. A refused form has its error above it, tied to the fields it is about.
-fn recovery_page(
-    state: &AppState,
-    headers: &HeaderMap,
-    message: &str,
-    sent: bool,
-    refused: Option<Refused>,
-) -> Page {
+/// The ID of the message that says where a recovery code may have gone.
+const RECOVER_SENT: &str = "recover-sent";
+
+/// The recovery forms (`request` and `reset`). After a request, the page says where a code
+/// may have gone, in the same words whether or not the address belongs to an account; the
+/// request form holds the address, to send another code or change it; and the code field,
+/// which is all the code step needs besides the new password, is focused and described by
+/// that. A refused form has its error above it, tied to the fields it is about.
+fn recovery_page(state: &AppState, headers: &HeaderMap, answer: Option<Answer>) -> Page {
     let csrf = Csrf::of(state, headers);
+    let refused = answer.and_then(Answer::refused);
+    let requested = answer.and_then(Answer::sent_to);
     let attrs = |form: &str, id: &str, first: bool| Refused::attrs(refused, form, id, first);
+    let message = match requested {
+        Some(address) => format!(
+            "<p role=\"status\" id=\"{RECOVER_SENT}\">If <strong>{}</strong> can recover an \
+             account, check its inbox for a recovery code.</p>",
+            esc(address)
+        ),
+        None => format!("<p>{RECOVERY_INTRO}</p>"),
+    };
     let body = format!(
-        "<p{role}>{message}</p>{request_alert}<form method=\"post\" action=\"{path}\">{token}{request}\n\
+        "{message}{request_alert}<form method=\"post\" action=\"{path}\">{token}{request}\n\
          <label for=\"recover-address\">Verified email address</label>\n\
          <input type=\"email\" id=\"recover-address\" name=\"address\"{typed} autocomplete=\"email\" required{address_attrs}>\n\
          <div class=\"actions\"><button type=\"submit\">Send recovery code</button></div></form>\n\
@@ -520,12 +586,14 @@ fn recovery_page(
          <input type=\"password\" id=\"recover-new2\" name=\"new2\" autocomplete=\"new-password\" required{new2_attrs}>\n\
          <p>Resetting your password signs out your browsers and devices. A device without a key backup can lose access to older encrypted messages.</p>\n\
          <div class=\"actions\"><button type=\"submit\">Reset password and sign out devices</button></div></form>",
-        role = if sent { " role=\"status\"" } else { "" },
         request_alert = Refused::alert_for(refused, "request"),
-        typed = Refused::value(refused, "request"),
+        typed = Answer::value(answer, "request"),
         address_attrs = attrs("request", "recover-address", true),
         reset_alert = Refused::alert_for(refused, "reset"),
-        code_attrs = attrs("reset", "recover-code", true),
+        code_attrs = match requested {
+            Some(_) => field(None, "recover-code", Some(RECOVER_SENT), true),
+            None => attrs("reset", "recover-code", true),
+        },
         new_attrs = attrs("reset", "recover-new", false),
         new2_attrs = attrs("reset", "recover-new2", false),
         path = esc(&state.path("recover")),
@@ -541,7 +609,7 @@ pub(crate) async fn recover_form(State(state): State<AppState>, headers: HeaderM
     if state.host.account_email().is_none() {
         return pages::not_found(&state);
     }
-    recovery_page(&state, &headers, RECOVERY_INTRO, false, None).render(&state)
+    recovery_page(&state, &headers, None).render(&state)
 }
 
 /// POST /recover
@@ -573,7 +641,7 @@ pub(crate) async fn recover_submit(
                 FormError::about(fields, message)
             },
         };
-        recovery_page(&state, &headers, RECOVERY_INTRO, false, Some(refused))
+        recovery_page(&state, &headers, Some(Answer::Refused(refused)))
             .status(status)
             .render(&state)
     };
@@ -596,14 +664,8 @@ pub(crate) async fn recover_submit(
             {
                 tracing::warn!("the homeserver failed to enqueue an email recovery request");
             }
-            recovery_page(
-                &state,
-                &headers,
-                "If this address can recover an account, check its inbox for a recovery code.",
-                true,
-                None,
-            )
-            .render(&state)
+            // the address as the user typed it (normalized), whether or not an account has it
+            recovery_page(&state, &headers, Some(Answer::Sent(&address))).render(&state)
         }
         Some("reset") => {
             let refuse = |fields: &[&str], message: &str, status: StatusCode| {

@@ -19,6 +19,7 @@ use crate::{
     host::{Availability, HostError, NewUser},
     http_util::{Csrf, Peer, check_form, see_other},
     pages::{self, Back, FormError, Page, alert, esc, field, form_alert, hidden},
+    registration_email::SendEmail,
     session,
     state::AppState,
 };
@@ -443,14 +444,16 @@ pub(crate) async fn logout(
     }
 }
 
-/// What the user typed in the registration form, to fill it in again after an error. The
-/// passwords and codes are not sent back.
+/// What the user typed in the registration form, to fill it in again after an error, and in
+/// the separate form that sends the email code, to fill in the next step after a code was sent
+/// or that form again after it was refused. The passwords and codes are not sent back.
 #[derive(Clone, Copy, Default)]
 struct Typed<'a> {
     username: Option<&'a str>,
+    /// The address of the account form.
     email: Option<&'a str>,
-    /// The address of the separate form that sends the email code.
-    send_email: Option<&'a str>,
+    /// The form that sends the email code.
+    send_email: SendEmail<'a>,
 }
 
 fn register_page(
@@ -473,6 +476,8 @@ fn register_page(
         (String::new(), None)
     };
     let mail_form = crate::registration_email::fields(state, csrf, next, error, typed.send_email);
+    // after a code was sent, the account form holds its address too
+    let sent_to = typed.send_email.sent_to();
     // below the form that sends the email code, a heading of its own ends that form's section
     let heading = if mail_form.is_empty() {
         ""
@@ -498,7 +503,12 @@ fn register_page(
         password_attrs = field(error, "password", password_help, false),
         password2_attrs = field(error, "password2", None, false),
         action = esc(&state.path("register")),
-        mail_inputs = crate::registration_email::inputs(state, error, typed.email),
+        mail_inputs = crate::registration_email::inputs(
+            state,
+            error,
+            sent_to.or(typed.email),
+            sent_to.is_some()
+        ),
         policy_fields = policy.fields(error),
         csrf = hidden("csrf", &csrf.token(state, "register")),
         next = hidden("next", &next.encode()),
@@ -541,13 +551,29 @@ pub(crate) fn register_mail_refused(
     status: StatusCode,
 ) -> Response {
     let typed = Typed {
-        send_email: address,
+        send_email: SendEmail::Refused(address),
         ..Typed::default()
     };
     let error = FormError::about(crate::registration_email::SEND_FIELDS, message);
     register_page(state, csrf, next, typed, Some(error))
         .status(status)
         .render(state)
+}
+
+/// The registration page after a registration code went to `address`: both forms hold the
+/// address, so that the user enters only the code with the rest of the account, and the page
+/// says where the code went. The checks of `POST /register/email` came first.
+pub(crate) fn register_after_code(
+    state: &AppState,
+    csrf: &Csrf,
+    next: &Next,
+    address: &str,
+) -> Response {
+    let typed = Typed {
+        send_email: SendEmail::Sent(address),
+        ..Typed::default()
+    };
+    register_page(state, csrf, next, typed, None).render(state)
 }
 
 /// `POST /register`
@@ -582,7 +608,7 @@ pub(crate) async fn register_submit(
     let typed = Typed {
         username,
         email: form.get("email"),
-        send_email: None,
+        send_email: SendEmail::Empty,
     };
     let refuse = |error: FormError, status: StatusCode| {
         register_page(&state, &csrf, &next, typed, Some(error))

@@ -94,7 +94,22 @@ async fn add(lab: &Lab, browser: &mut Browser<'_>, address: &str) {
         "{}",
         r.body
     );
-    assert!(browser.get("account/email").await.body.contains(address));
+    assert!(
+        browser
+            .get("account/email")
+            .await
+            .body
+            .contains(&html(address))
+    );
+}
+
+/// `s` as the pages write it in HTML.
+fn html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('\'', "&#39;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 #[tokio::test]
@@ -111,14 +126,16 @@ async fn verified_mailbox_signs_in_and_recovers_the_account() {
     );
 
     let mut guest = lab.browser();
-    let unknown = recovery(
-        &mut guest,
-        &[("action", "request"), ("address", "unknown@example.org")],
-    )
-    .await;
+    const UNKNOWN: &str = "unknown@example.org";
+    let unknown = recovery(&mut guest, &[("action", "request"), ("address", UNKNOWN)]).await;
     let known = recovery(&mut guest, &[("action", "request"), ("address", ADDRESS)]).await;
     assert_eq!(known.status, unknown.status);
-    assert_eq!(known.body, unknown.body);
+    // the same page, but for the address the user typed, which it shows back
+    assert!(known.body.contains(ADDRESS) && unknown.body.contains(UNKNOWN));
+    assert_eq!(
+        known.body.replace(ADDRESS, "X"),
+        unknown.body.replace(UNKNOWN, "X")
+    );
     assert!(lab.host.take_email_code("unknown@example.org").is_none());
     let message = lab.host.take_email_code(ADDRESS).expect("recovery email");
     assert_eq!(message.page, format!("{ISSUER}recover"));
@@ -159,6 +176,138 @@ async fn verified_mailbox_signs_in_and_recovers_the_account() {
     assert_eq!(other.get("account/").await.status, StatusCode::SEE_OTHER);
     let r = recovery(&mut guest, &fields).await;
     assert!(r.status.is_client_error(), "{}", r.body);
+}
+
+/// An address that HTML must escape, and how the pages write it.
+const QUOTED: &str = "o'brien&co@example.org";
+const QUOTED_HTML: &str = "o&#39;brien&amp;co@example.org";
+
+#[tokio::test]
+async fn the_verify_step_holds_the_address_the_code_went_to() {
+    let lab = lab_with_email().await;
+    let mut b = signed_in(&lab).await;
+    let page = b.get("account/email").await;
+    let sent = b
+        .submit(
+            &page,
+            "account/email",
+            "value=\"send\"",
+            &[("address", QUOTED), ("current", PASSWORD)],
+        )
+        .await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.body);
+    assert!(
+        sent.body.contains(&format!(
+            "Check the inbox of <strong>{QUOTED_HTML}</strong>"
+        )),
+        "{}",
+        sent.body
+    );
+    assert!(sent.body.contains(&format!("value=\"{QUOTED_HTML}\"")));
+    assert!(!sent.body.contains("o'brien"), "{}", sent.body);
+    let code = lab
+        .host
+        .take_email_code(QUOTED)
+        .expect("verification email");
+    // nothing to type but the code and the password: the form holds the address
+    let r = b
+        .submit(
+            &sent,
+            "account/email",
+            "value=\"verify\"",
+            &[("code", &code.code), ("current", PASSWORD)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let page = b.get("account/email").await;
+    assert!(
+        page.body
+            .contains(&format!("<option>{QUOTED_HTML}</option>"))
+    );
+    let mail = lab.host.account_email().expect("email");
+    assert_eq!(
+        mail.verified_user(QUOTED).await.unwrap().as_deref(),
+        Some(lab.alice.as_str())
+    );
+    // the verify step still takes the password
+    let page = b.get("account/email").await;
+    let sent = b
+        .submit(
+            &page,
+            "account/email",
+            "value=\"send\"",
+            &[("address", "second@example.org"), ("current", PASSWORD)],
+        )
+        .await;
+    let code = lab.host.take_email_code("second@example.org").unwrap();
+    let r = b
+        .submit(
+            &sent,
+            "account/email",
+            "value=\"verify\"",
+            &[("code", &code.code)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(
+        mail.verified_user("second@example.org")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn the_recovery_code_step_needs_only_the_code_and_shows_the_address() {
+    let lab = lab_with_email().await;
+    let mut account = signed_in(&lab).await;
+    add(&lab, &mut account, QUOTED).await;
+    let mut guest = lab.browser();
+    let page = guest.get("recover").await;
+    let sent = guest
+        .submit(
+            &page,
+            "recover",
+            "value=\"request\"",
+            &[("address", QUOTED)],
+        )
+        .await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.body);
+    assert!(
+        sent.body.contains(&format!(
+            "If <strong>{QUOTED_HTML}</strong> can recover an account"
+        )),
+        "{}",
+        sent.body
+    );
+    assert!(!sent.body.contains("o'brien"), "{}", sent.body);
+    assert!(lab.host.take_email_code(QUOTED).is_some());
+    // another code, without typing the address again
+    let again = guest
+        .submit(&sent, "recover", "value=\"request\"", &[])
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    let code = lab.host.take_email_code(QUOTED).expect("recovery email");
+    let r = guest
+        .submit(
+            &again,
+            "recover",
+            "value=\"reset\"",
+            &[
+                ("code", &code.code),
+                ("new", "replacement password"),
+                ("new2", "replacement password"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(
+        lab.host
+            .check_password("alice", "replacement password")
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]

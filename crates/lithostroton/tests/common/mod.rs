@@ -71,14 +71,46 @@ pub fn hidden_in(html: &str, name: &str) -> Option<String> {
     let needle = format!("name=\"{name}\" value=\"");
     let start = html.find(&needle)? + needle.len();
     let end = html[start..].find('"')? + start;
-    Some(
-        html[start..end]
-            .replace("&amp;", "&")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">"),
-    )
+    Some(unescape(&html[start..end]))
+}
+
+/// The text of an escaped attribute value; `&amp;` last, so that `&amp;quot;` stays `&quot;`.
+fn unescape(value: &str) -> String {
+    value
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// What a browser that fills in nothing itself (no autofill, no typing) sends with the form of
+/// the page that posts to `path` and contains `marker`: the name of each of its fields with
+/// the value the page gave it, empty if none.
+pub fn form_values(html: &str, path: &str, marker: &str) -> Vec<(String, String)> {
+    let action = format!("action=\"{PREFIX}/{path}\"");
+    let form = html
+        .split("<form")
+        .skip(1)
+        .map(|f| &f[..f.find("</form>").unwrap_or(f.len())])
+        .find(|f| f.contains(&action) && f.contains(marker))
+        .unwrap_or_else(|| panic!("no form to {path} with {marker} in {html}"));
+    let attr = |tag: &str, name: &str| {
+        let needle = format!(" {name}=\"");
+        let start = tag.find(&needle)? + needle.len();
+        let end = tag[start..].find('"')? + start;
+        Some(unescape(&tag[start..end]))
+    };
+    form.split("<input")
+        .skip(1)
+        .filter_map(|tag| {
+            let tag = &tag[..tag.find('>')?];
+            if tag.contains("type=\"checkbox\"") && !tag.contains(" checked") {
+                return None;
+            }
+            Some((attr(tag, "name")?, attr(tag, "value").unwrap_or_default()))
+        })
+        .collect()
 }
 
 impl Lab {
@@ -476,6 +508,32 @@ impl Browser<'_> {
         self.keep_cookies(&r);
         self.keep_referrer_policy(&r);
         r
+    }
+
+    /// Submits the form of `page` that posts to `path` and contains `marker` as a user whose
+    /// browser fills in nothing: with what the page filled in, and the fields the user `typed`,
+    /// each of which must be in the form and left empty by the page.
+    pub async fn submit(
+        &mut self,
+        page: &Resp,
+        path: &str,
+        marker: &str,
+        typed: &[(&str, &str)],
+    ) -> Resp {
+        let mut fields = form_values(&page.body, path, marker);
+        for (name, value) in typed {
+            let (_, filled) = fields
+                .iter_mut()
+                .find(|(n, _)| n == name)
+                .unwrap_or_else(|| panic!("no field {name} to type in: {}", page.body));
+            assert!(filled.is_empty(), "the page filled in {name} with {filled}");
+            *filled = (*value).to_owned();
+        }
+        let fields: Vec<(&str, &str)> = fields
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .collect();
+        self.post(path, &fields).await
     }
 
     /// Signs in as alice on the sign-in page `login_path`, returns where it sends the browser.

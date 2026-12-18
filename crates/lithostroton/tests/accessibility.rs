@@ -442,6 +442,94 @@ async fn registration_errors_are_tied_to_the_fields_and_keep_what_was_typed() {
     assert_eq!(focused(&r), ["accept-terms"]);
 }
 
+/// The field is described by the status message `status` that says where a code went, and
+/// nothing marks it invalid.
+fn assert_told_where_the_code_went(page: &Resp, id: &str, status: &str) {
+    assert!(
+        page.body
+            .contains(&format!("<p role=\"status\" id=\"{status}\">")),
+        "{}",
+        page.body
+    );
+    let f = field(page, id);
+    assert_eq!(
+        f.get("aria-describedby").map(String::as_str),
+        Some(status),
+        "{id}: {f:?}"
+    );
+    assert!(!f.contains_key("aria-invalid"), "{id}: {f:?}");
+    assert!(!page.body.contains("role=\"alert\""), "{}", page.body);
+}
+
+/// WCAG 3.3.7: the step after a code was sent holds the address it went to, in labelled
+/// fields that say what they take, and says where the code went.
+#[tokio::test]
+async fn the_steps_after_a_code_was_sent_hold_the_address() {
+    let lab = full_lab().await;
+    let mut guest = lab.browser();
+    let page = guest.get("register").await;
+    let r = guest
+        .submit(&page, "register/email", "", &[("email", "new@example.org")])
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_document(&r, "Create an account on example.org");
+    assert_labelled(&r);
+    assert_autocomplete(&r, "send-email", "email");
+    assert_autocomplete(&r, "email", "email");
+    assert_autocomplete(&r, "email-code", "one-time-code");
+    for id in ["send-email", "email"] {
+        assert_eq!(field(&r, id).get("value").unwrap(), "new@example.org");
+    }
+    assert_told_where_the_code_went(&r, "email-code", "email-sent");
+    assert_eq!(focused(&r), ["username"]);
+
+    let page = guest.get("recover").await;
+    let r = guest
+        .submit(
+            &page,
+            "recover",
+            "value=\"request\"",
+            &[("address", "someone@example.org")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_document(&r, "Recover your account");
+    assert_labelled(&r);
+    assert_autocomplete(&r, "recover-address", "email");
+    assert_autocomplete(&r, "recover-code", "one-time-code");
+    assert_eq!(
+        field(&r, "recover-address").get("value").unwrap(),
+        "someone@example.org"
+    );
+    assert_told_where_the_code_went(&r, "recover-code", "recover-sent");
+    assert_eq!(focused(&r), ["recover-code"]);
+
+    let mut b = lab.browser();
+    let r = b.login("login?next=account", "alice", PASSWORD).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let page = b.get("account/email").await;
+    assert_eq!(focused(&page), Vec::<String>::new());
+    let r = b
+        .submit(
+            &page,
+            "account/email",
+            "value=\"send\"",
+            &[("address", "new@example.org"), ("current", PASSWORD)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_document(&r, "Email addresses");
+    assert_labelled(&r);
+    for id in ["send-address", "verify-address"] {
+        assert_autocomplete(&r, id, "email");
+        assert_eq!(field(&r, id).get("value").unwrap(), "new@example.org");
+    }
+    assert_autocomplete(&r, "verify-code", "one-time-code");
+    assert_autocomplete(&r, "verify-current", "current-password");
+    assert_told_where_the_code_went(&r, "verify-code", "verify-sent");
+    assert_eq!(focused(&r), ["verify-code"]);
+}
+
 #[tokio::test]
 async fn account_and_device_errors_are_tied_to_the_fields() {
     let lab = Lab::new().await;

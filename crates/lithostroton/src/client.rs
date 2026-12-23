@@ -2,6 +2,8 @@
 //! and redirect URIs (the specification's "Client registration" section, RFC 8252 section 7
 //! for native apps), and the matching of redirect URIs at authorization time.
 
+use std::time::Duration;
+
 use axum::{
     Json,
     body::Bytes,
@@ -21,6 +23,11 @@ pub(crate) const GRANT_DEVICE_CODE: &str = "urn:ietf:params:oauth:grant-type:dev
 /// Store kinds.
 pub(crate) const KIND_CLIENT: &str = "client";
 const KIND_CLIENT_DIGEST: &str = "client_digest";
+
+/// How long a registration is kept that nobody has signed in with, counted from the last time
+/// it was asked for. Clients register at the start of each sign-in, so this only has to
+/// outlast one; the rest is for clients that hold on to their ID all the same.
+const UNUSED_LIFE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// The most redirect URIs a client may register.
 const MAX_REDIRECT_URIS: usize = 20;
@@ -64,6 +71,15 @@ pub(crate) struct Client {
     pub client_id: String,
     pub client_id_issued_at: u64,
     pub metadata: ClientMetadata,
+    /// Whether anyone has signed in with it: until then the registration expires
+    /// ([`UNUSED_LIFE`]), from then on it is kept, as it may have sessions. True for what was
+    /// registered before this was recorded.
+    #[serde(default = "yes")]
+    pub used: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Client {
@@ -441,36 +457,61 @@ pub(crate) async fn find(state: &AppState, client_id: &str) -> Result<Option<Cli
 
 /// Registers a client, or returns the client already registered with the same metadata (the
 /// de-duplication the specification suggests: every client registers anew at each sign-in).
+/// Until someone signs in with it, the registration expires.
 pub(crate) async fn register(
     state: &AppState,
     metadata: ClientMetadata,
 ) -> Result<Client, OAuthError> {
-    let canonical = serde_json::to_vec(&metadata).map_err(|_| OAuthError::server_error())?;
-    let digest = crypto::s256(&String::from_utf8_lossy(&canonical));
+    let expires = Some(state.now() + UNUSED_LIFE);
+    let digest = digest_of(&metadata)?;
     if let Some(existing) = state
         .store
         .get::<String>(KIND_CLIENT_DIGEST, &digest)
         .await?
-        && let Some(client) = find(state, &existing.value).await?
-        && client.metadata == metadata
+        && let Some(found) = state
+            .store
+            .get::<Client>(KIND_CLIENT, &existing.value)
+            .await?
+        && found.value.metadata == metadata
     {
+        let client = found.value;
+        // Asked for again: the time starts anew. If the client is replaced in the meantime,
+        // someone has just signed in with it and it is kept.
+        if !client.used
+            && state
+                .store
+                .replace(KIND_CLIENT, &client.client_id, &found.raw, &client, expires)
+                .await?
+        {
+            state
+                .store
+                .replace(
+                    KIND_CLIENT_DIGEST,
+                    &digest,
+                    &existing.raw,
+                    &existing.value,
+                    expires,
+                )
+                .await?;
+        }
         return Ok(client);
     }
     let client = Client {
         client_id: crypto::random_id(),
         client_id_issued_at: state.unix(),
         metadata,
+        used: false,
     };
     if !state
         .store
-        .insert(KIND_CLIENT, &client.client_id, &client, None)
+        .insert(KIND_CLIENT, &client.client_id, &client, expires)
         .await?
     {
         return Err(OAuthError::server_error());
     }
     if !state
         .store
-        .insert(KIND_CLIENT_DIGEST, &digest, &client.client_id, None)
+        .insert(KIND_CLIENT_DIGEST, &digest, &client.client_id, expires)
         .await?
     {
         // registered at the same moment by another request: use that one
@@ -486,6 +527,79 @@ pub(crate) async fn register(
         }
     }
     Ok(client)
+}
+
+/// The key of [`KIND_CLIENT_DIGEST`] for a client with this metadata.
+fn digest_of(metadata: &ClientMetadata) -> Result<String, OAuthError> {
+    let canonical = serde_json::to_vec(metadata).map_err(|_| OAuthError::server_error())?;
+    Ok(crypto::s256(&String::from_utf8_lossy(&canonical)))
+}
+
+/// Keeps the registration of a client that someone signs in with: a registration with an
+/// active session must not go. Called before the session is made, so that there is never a
+/// session whose client can expire.
+pub(crate) async fn keep(state: &AppState, client: &Client) -> Result<(), OAuthError> {
+    if client.used {
+        return Ok(());
+    }
+    let used = Client {
+        used: true,
+        ..client.clone()
+    };
+    // Another request can keep or extend the same client at the same moment: look again.
+    for _ in 0..5 {
+        let kept = match state
+            .store
+            .get::<Client>(KIND_CLIENT, &client.client_id)
+            .await?
+        {
+            Some(found) if found.value.used => true,
+            Some(found) => {
+                state
+                    .store
+                    .replace(KIND_CLIENT, &client.client_id, &found.raw, &used, None)
+                    .await?
+            }
+            // expired since this request found it
+            None => {
+                state
+                    .store
+                    .insert(KIND_CLIENT, &client.client_id, &used, None)
+                    .await?
+            }
+        };
+        if kept {
+            return keep_digest(state, &used).await;
+        }
+    }
+    Err(OAuthError::server_error())
+}
+
+/// Lets later registrations with the same metadata find a kept client. Where this fails, or a
+/// registration sets the expiry again at the same moment, they get a client of their own once
+/// the entry has expired; the kept client stays.
+async fn keep_digest(state: &AppState, client: &Client) -> Result<(), OAuthError> {
+    let digest = digest_of(&client.metadata)?;
+    match state
+        .store
+        .get::<String>(KIND_CLIENT_DIGEST, &digest)
+        .await?
+    {
+        Some(found) if found.value == client.client_id => {
+            state
+                .store
+                .replace(KIND_CLIENT_DIGEST, &digest, &found.raw, &found.value, None)
+                .await?;
+        }
+        Some(_) => {}
+        None => {
+            state
+                .store
+                .insert(KIND_CLIENT_DIGEST, &digest, &client.client_id, None)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// `POST registration_endpoint`: dynamic client registration (RFC 7591 section 3).
@@ -639,6 +753,7 @@ mod tests {
         Client {
             client_id: "c".into(),
             client_id_issued_at: 0,
+            used: true,
             metadata: ClientMetadata {
                 application_type: app,
                 client_uri: "https://example.com/".into(),

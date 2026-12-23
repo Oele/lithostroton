@@ -22,8 +22,8 @@
 //!
 //! | kind              | what                                         | lives               |
 //! |-------------------|----------------------------------------------|---------------------|
-//! | `client`          | a registered client's metadata               | until deleted       |
-//! | `client_digest`   | client ID by digest of its metadata          | until deleted       |
+//! | `client`          | a registered client's metadata               | 30 days, or until deleted once someone signed in with it |
+//! | `client_digest`   | client ID by digest of its metadata          | as its `client`     |
 //! | `browser_session` | a signed-in browser                          | browser session ttl |
 //! | `browser_epoch`   | per-user browser revocation generation       | until deleted       |
 //! | `authorization`   | an authorization request awaiting the user  | 30 minutes          |

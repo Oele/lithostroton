@@ -238,6 +238,7 @@ pub(crate) async fn start_session(
         client_name: client.metadata.client_name.clone(),
         scope: scope.to_owned(),
     };
+    client::keep(state, client).await?;
     if crate::admin::requested(scope) {
         let admin = admin_policy(state, user_id, &client.client_id).await?;
         if state.host.account_email().is_some() != credential_version.is_some() {

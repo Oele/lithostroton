@@ -5,10 +5,12 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::*;
 use http::StatusCode;
-use lithostroton::Host;
-use serde_json::json;
+use lithostroton::{Host, Store};
+use serde_json::{Value, json};
 
 #[tokio::test]
 async fn metadata_has_what_the_spec_requires() {
@@ -59,6 +61,106 @@ async fn registration_answers_201_and_deduplicates() {
     let mut other = web_client();
     other["client_name"] = json!("Other");
     assert_ne!(lab.register(other).await, id);
+}
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Whether the server still knows the client: with a client it knows, the token endpoint gets
+/// as far as the code.
+async fn known(lab: &Lab, client_id: &str) -> bool {
+    let r = lab
+        .token(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", client_id),
+            ("code", "none"),
+        ])
+        .await;
+    match r.json()["error"].as_str().unwrap() {
+        "invalid_grant" => true,
+        "invalid_client" => false,
+        other => panic!("{other}: {}", r.body),
+    }
+}
+
+#[tokio::test]
+async fn a_registration_nobody_signs_in_with_expires() {
+    let lab = Lab::new().await;
+    let id = lab.register_web().await;
+    lab.clock.advance(DAY * 29);
+    assert!(known(&lab, &id).await);
+    // the client registers at its next attempt: the same client, and the time starts anew
+    assert_eq!(lab.register_web().await, id);
+    lab.clock.advance(DAY * 29);
+    assert!(known(&lab, &id).await);
+    lab.clock.advance(DAY * 2);
+    assert!(!known(&lab, &id).await);
+    assert_eq!(
+        (lab.store.count("client"), lab.store.count("client_digest")),
+        (0, 0)
+    );
+    // and registering works as for a new client
+    let again = lab.register_web().await;
+    assert_ne!(again, id);
+    lab.sign_in(&again, "DEVICE").await;
+}
+
+#[tokio::test]
+async fn a_registration_someone_signed_in_with_is_kept() {
+    let lab = Lab::new().await;
+    let id = lab.register_web().await;
+    lab.clock.advance(DAY * 29);
+    let tokens = lab.sign_in(&id, "DEVICE").await;
+    // registering again does not make it expire after all
+    assert_eq!(lab.register_web().await, id);
+    lab.clock.advance(DAY * 400);
+    assert_eq!(lab.register_web().await, id);
+    let r = lab
+        .token(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", &id),
+            ("refresh_token", tokens["refresh_token"].as_str().unwrap()),
+        ])
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        (lab.store.count("client"), lab.store.count("client_digest")),
+        (1, 1)
+    );
+}
+
+#[tokio::test]
+async fn a_registration_a_device_signed_in_with_is_kept() {
+    let lab = Lab::new().await;
+    let id = lab.register_web().await;
+    let d = device_authorize(&lab, &id, "QRDEVICE01").await;
+    let page = d["verification_uri_complete"].as_str().unwrap();
+    let mut b = lab.browser();
+    let r = b.get(page).await;
+    b.login(&r.location(), "alice", PASSWORD).await;
+    answer_device(&mut b, page, "allow").await;
+    let r = poll(&lab, &id, d["device_code"].as_str().unwrap()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    lab.clock.advance(DAY * 400);
+    assert!(known(&lab, &id).await);
+}
+
+/// What is in the store of a server that ran an earlier version: no word on whether the client
+/// was used. It may have sessions, so it is kept.
+#[tokio::test]
+async fn a_registration_from_before_expiry_is_kept() {
+    let lab = Lab::new().await;
+    let id = lab.register_web().await;
+    let raw = lab.store.take("client", &id).await.unwrap().unwrap();
+    let mut client: Value = serde_json::from_slice(&raw).unwrap();
+    let used = client.as_object_mut().unwrap().remove("used");
+    assert_eq!(used, Some(json!(false)));
+    let raw = serde_json::to_vec(&client).unwrap();
+    assert!(lab.store.insert("client", &id, &raw, None).await.unwrap());
+    lab.clock.advance(DAY * 20);
+    assert_eq!(lab.register_web().await, id);
+    lab.sign_in(&id, "DEVICE").await;
+    lab.clock.advance(DAY * 400);
+    assert!(known(&lab, &id).await);
 }
 
 #[tokio::test]

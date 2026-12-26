@@ -12,14 +12,29 @@ use sha2::{Digest, Sha256};
 use crate::{clock::Clock, config::RateLimit};
 
 /// How many keys a limiter keeps before it drops the buckets that have refilled without
-/// waiting for the next [`Limiter::prune`].
+/// waiting for the next [`Limiter::prune`]. If more than half of them stay, it does so again at
+/// twice as many as stayed, so that it does not go over all of them for every request.
 const PRUNE_AT: usize = 10_000;
 
 pub(crate) struct Limiter {
     limit: RateLimit,
     clock: Clock,
+    buckets: Mutex<Buckets>,
+}
+
+struct Buckets {
     /// By the SHA-256 of the key: a key may be what someone typed, of any length.
-    buckets: Mutex<HashMap<[u8; 32], Bucket>>,
+    by_key: HashMap<[u8; 32], Bucket>,
+    /// With how many keys the refilled ones are dropped.
+    prune_at: usize,
+}
+
+impl Buckets {
+    fn prune(&mut self, now: SystemTime, every: f64, burst: f64) {
+        self.by_key
+            .retain(|_, b| refill(b, now, every, burst) < burst);
+        self.prune_at = PRUNE_AT.max(self.by_key.len() * 2);
+    }
 }
 
 struct Bucket {
@@ -32,7 +47,10 @@ impl Limiter {
         Limiter {
             limit,
             clock,
-            buckets: Mutex::new(HashMap::new()),
+            buckets: Mutex::new(Buckets {
+                by_key: HashMap::new(),
+                prune_at: PRUNE_AT,
+            }),
         }
     }
 
@@ -62,8 +80,8 @@ impl Limiter {
         let every = self.limit.every.as_secs_f64();
         let now = self.clock.now();
         let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        buckets.retain(|_, b| refill(b, now, every, burst) < burst);
-        buckets.shrink_to_fit();
+        buckets.prune(now, every, burst);
+        buckets.by_key.shrink_to_fit();
     }
 
     /// Refills `key`'s bucket and applies `f` to its tokens; `f` gives the new count and whether
@@ -76,13 +94,16 @@ impl Limiter {
         let every = self.limit.every.as_secs_f64();
         let now = self.clock.now();
         let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        if buckets.len() >= PRUNE_AT {
-            buckets.retain(|_, b| refill(b, now, every, burst) < burst);
+        if buckets.by_key.len() >= buckets.prune_at {
+            buckets.prune(now, every, burst);
         }
-        let b = buckets.entry(Sha256::digest(key).into()).or_insert(Bucket {
-            tokens: burst,
-            at: now,
-        });
+        let b = buckets
+            .by_key
+            .entry(Sha256::digest(key).into())
+            .or_insert(Bucket {
+                tokens: burst,
+                at: now,
+            });
         let (tokens, ok) = f(refill(b, now, every, burst));
         b.tokens = tokens;
         b.at = now;
@@ -176,7 +197,7 @@ mod tests {
         let n = now.clone();
         let clock = Clock::from_fn(move || *n.lock().unwrap());
         let l = Limiter::new(RateLimit::new(2, Duration::from_secs(10)), clock);
-        let kept = || l.buckets.lock().unwrap().len();
+        let kept = || l.buckets.lock().unwrap().by_key.len();
         assert!(l.check("once").is_ok());
         assert!(l.check("twice").is_ok());
         assert!(l.check("twice").is_ok());
@@ -190,6 +211,32 @@ mod tests {
         *now.lock().unwrap() += Duration::from_secs(20);
         l.prune();
         assert_eq!(kept(), 0);
+    }
+
+    #[test]
+    fn many_keys_are_not_gone_over_every_time() {
+        let now = Arc::new(Mutex::new(SystemTime::UNIX_EPOCH));
+        let n = now.clone();
+        let clock = Clock::from_fn(move || *n.lock().unwrap());
+        let l = Limiter::new(RateLimit::new(2, Duration::from_secs(10)), clock);
+        let state = || {
+            let b = l.buckets.lock().unwrap();
+            (b.by_key.len(), b.prune_at)
+        };
+        for key in 0..=PRUNE_AT {
+            assert!(l.check(&key.to_string()).is_ok());
+        }
+        // none had refilled: not looked at again before there are twice as many
+        assert_eq!(state(), (PRUNE_AT + 1, 2 * PRUNE_AT));
+        *now.lock().unwrap() += Duration::from_secs(10);
+        for key in PRUNE_AT + 1..=2 * PRUNE_AT {
+            assert!(l.check(&key.to_string()).is_ok());
+        }
+        // the last of these found twice as many: the refilled ones are gone, not the new ones
+        assert_eq!(state(), (PRUNE_AT, 2 * (PRUNE_AT - 1)));
+        *now.lock().unwrap() += Duration::from_secs(10);
+        l.prune();
+        assert_eq!(state(), (0, PRUNE_AT));
     }
 
     #[test]

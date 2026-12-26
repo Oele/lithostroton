@@ -5,10 +5,14 @@
 
 mod common;
 
-use std::time::Duration;
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use common::*;
 use http::StatusCode;
+use lithostroton::{Clock, Config, Embedded, MemoryStore, Store, StoreError, testing::MemoryHost};
 use serde_json::json;
 
 // ---- no open redirects ----
@@ -680,6 +684,75 @@ async fn user_code_guessing_is_rate_limited() {
     lab.clock.advance(Duration::from_secs(6));
     let r = b.get(&right).await;
     assert_eq!(r.status, StatusCode::OK);
+}
+
+/// A store whose reads take a while, as a database's do.
+struct SlowStore(MemoryStore);
+
+#[async_trait::async_trait]
+impl Store for SlowStore {
+    async fn insert(
+        &self,
+        kind: &str,
+        key: &str,
+        value: &[u8],
+        expires_at: Option<SystemTime>,
+    ) -> Result<bool, StoreError> {
+        self.0.insert(kind, key, value, expires_at).await
+    }
+
+    async fn get(&self, kind: &str, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.0.get(kind, key).await
+    }
+
+    async fn replace(
+        &self,
+        kind: &str,
+        key: &str,
+        expected: &[u8],
+        value: &[u8],
+        expires_at: Option<SystemTime>,
+    ) -> Result<bool, StoreError> {
+        self.0.replace(kind, key, expected, value, expires_at).await
+    }
+
+    async fn take(&self, kind: &str, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        self.0.take(kind, key).await
+    }
+
+    async fn delete(&self, kind: &str, key: &str) -> Result<(), StoreError> {
+        self.0.delete(kind, key).await
+    }
+}
+
+#[tokio::test]
+async fn user_codes_guessed_at_the_same_time_all_count() {
+    use tower::ServiceExt;
+
+    let embedded = Embedded::start(
+        Config::new(ISSUER.parse().unwrap(), "example.org"),
+        Arc::new(MemoryHost::new("example.org", Clock::system())),
+        Arc::new(SlowStore(MemoryStore::new())),
+    )
+    .await
+    .unwrap();
+    let guesses: Vec<_> = (0..40)
+        .map(|_| {
+            let request = http::Request::get("/link?code=BBBB-BBBB")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            tokio::spawn(embedded.router().oneshot(request))
+        })
+        .collect();
+    let mut looked_up = 0;
+    for guess in guesses {
+        match guess.await.unwrap().unwrap().status() {
+            StatusCode::NOT_FOUND => looked_up += 1,
+            status => assert_eq!(status, StatusCode::TOO_MANY_REQUESTS),
+        }
+    }
+    assert_eq!(looked_up, 10);
 }
 
 #[tokio::test]

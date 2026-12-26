@@ -48,16 +48,12 @@ impl Limiter {
         })
     }
 
-    /// Whether `key` has a token, without taking it: for requests that cost a token only
-    /// when they fail, which [`Limiter::charge`] takes afterwards.
-    pub fn peek(&self, key: &str) -> Result<(), Duration> {
-        self.with_bucket(key, |tokens| (tokens, tokens >= 1.0))
-    }
-
-    /// Takes a token for `key` after the fact. The bucket may go below zero, so that requests
-    /// [`Limiter::peek`] let through at the same time all count.
-    pub fn charge(&self, key: &str) {
-        let _ = self.with_bucket(key, |tokens| (tokens - 1.0, true));
+    /// Gives back the token [`Limiter::check`] took for `key`: for requests that cost one only
+    /// when they fail. Taken beforehand, so that of requests at the same time no more are let
+    /// through than there are tokens.
+    pub fn give_back(&self, key: &str) {
+        let burst = f64::from(self.limit.burst.max(1));
+        let _ = self.with_bucket(key, |tokens| ((tokens + 1.0).min(burst), true));
     }
 
     /// Forgets the buckets that have refilled: a new one is the same.
@@ -146,23 +142,22 @@ mod tests {
     }
 
     #[test]
-    fn peek_and_charge() {
+    fn a_token_given_back_can_be_taken_again() {
         let now = Arc::new(Mutex::new(SystemTime::UNIX_EPOCH));
         let n = now.clone();
         let clock = Clock::from_fn(move || *n.lock().unwrap());
         let l = Limiter::new(RateLimit::new(2, Duration::from_secs(10)), clock);
         for _ in 0..5 {
-            assert!(l.peek("a").is_ok(), "peeking takes nothing");
+            assert!(l.check("a").is_ok());
+            l.give_back("a");
         }
-        // three requests let through at once all count: the bucket owes one
-        l.charge("a");
-        l.charge("a");
-        l.charge("a");
-        assert!(l.peek("a").is_err());
-        *now.lock().unwrap() += Duration::from_secs(10);
-        assert!(l.peek("a").is_err(), "the debt is paid first");
-        *now.lock().unwrap() += Duration::from_secs(10);
-        assert!(l.peek("a").is_ok());
+        // never more than the burst, also when the bucket refilled in between
+        assert!(l.check("a").is_ok());
+        *now.lock().unwrap() += Duration::from_secs(60);
+        l.give_back("a");
+        assert!(l.check("a").is_ok());
+        assert!(l.check("a").is_ok());
+        assert!(l.check("a").is_err());
     }
 
     #[test]
@@ -193,8 +188,8 @@ mod tests {
         for _ in 0..10_000 {
             assert!(l.check("a").is_ok());
         }
-        l.charge("a");
-        assert!(l.peek("a").is_ok());
+        l.give_back("a");
+        assert!(l.check("a").is_ok());
     }
 
     #[test]

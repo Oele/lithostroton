@@ -370,9 +370,9 @@ pub(crate) async fn link_form(
     let Some(typed) = q.code.filter(|c| !c.is_empty() && c.len() <= 64) else {
         return code_entry_page(&state, None, None).render(&state);
     };
-    // Only codes that match nothing count: guessing is what the limit is against. While it
-    // is reached, no code is looked up, right or wrong.
-    if state.limits.user_code.peek(&peer.0).is_err() {
+    // Only codes that match nothing count: guessing is what the limit is against, and a right
+    // code gets its token back. While it is reached, no code is looked up, right or wrong.
+    if state.limits.user_code.check(&peer.0).is_err() {
         return code_entry_page(
             &state,
             Some(&typed),
@@ -384,7 +384,6 @@ pub(crate) async fn link_form(
         .render(&state);
     }
     let invalid = || {
-        state.limits.user_code.charge(&peer.0);
         code_entry_page(
             &state,
             Some(&typed),
@@ -399,7 +398,11 @@ pub(crate) async fn link_form(
     let Some(code) = normalize_user_code(&typed) else {
         return invalid();
     };
-    let (_, read) = match pending_grant(&state, &code).await {
+    let found = pending_grant(&state, &code).await;
+    if !matches!(found, Ok(None)) {
+        state.limits.user_code.give_back(&peer.0);
+    }
+    let (_, read) = match found {
         Ok(Some(g)) => g,
         Ok(None) => return invalid(),
         Err(_) => return unavailable(&state),
@@ -495,7 +498,7 @@ pub(crate) async fn link_submit(
     // The same limit as on the code page: a signed-in user could guess codes here too. Its
     // errors are the code page's, which comes back with the code.
     let shown = display_user_code(&code);
-    if state.limits.user_code.peek(&peer.0).is_err() {
+    if state.limits.user_code.check(&peer.0).is_err() {
         return code_entry_page(
             &state,
             Some(&shown),
@@ -507,7 +510,6 @@ pub(crate) async fn link_submit(
         .render(&state);
     }
     let gone = || {
-        state.limits.user_code.charge(&peer.0);
         code_entry_page(
             &state,
             Some(&shown),
@@ -520,7 +522,11 @@ pub(crate) async fn link_submit(
         .status(StatusCode::NOT_FOUND)
         .render(&state)
     };
-    let (key, read) = match pending_grant(&state, &code).await {
+    let found = pending_grant(&state, &code).await;
+    if !matches!(found, Ok(None)) {
+        state.limits.user_code.give_back(&peer.0);
+    }
+    let (key, read) = match found {
         Ok(Some(g)) => g,
         Ok(None) => return gone(),
         Err(_) => return unavailable(&state),

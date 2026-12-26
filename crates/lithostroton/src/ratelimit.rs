@@ -118,6 +118,16 @@ pub(crate) fn address_key(ip: Option<IpAddr>) -> String {
     }
 }
 
+/// The network of an [`address_key`]: the /24 of an IPv4 address, the /48 of an IPv6 one. One
+/// party easily has all addresses of such a network, and seldom those of many.
+pub(crate) fn network_key(address: &str) -> &str {
+    let parts = match address.strip_suffix("::/64") {
+        Some(v6) => v6.rsplit_once(':'),
+        None => address.rsplit_once('.'),
+    };
+    parts.map_or(address, |(network, _)| network)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -199,5 +209,8 @@ mod tests {
         assert_eq!(address_key(Some(a)), address_key(Some(b)));
         let m: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
         assert_eq!(address_key(Some(m)), "192.0.2.1");
+        assert_eq!(network_key("192.0.2.1"), "192.0.2");
+        assert_eq!(network_key(&address_key(Some(a))), "2001:db8:1");
+        assert_eq!(network_key(&address_key(None)), "unknown");
     }
 }

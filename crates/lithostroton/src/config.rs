@@ -85,7 +85,8 @@ pub struct RendezvousConfig {
     pub create: RendezvousCreate,
     /// How long a session lives. Five minutes, the most MSC4388 recommends.
     pub lifetime: Duration,
-    /// How many sessions may exist at once. 10 000.
+    /// How many sessions may exist at once. 10 000. When there are as many, a new one takes the
+    /// place of one from the network (IPv4 /24, IPv6 /48) that has the most.
     pub max_sessions: usize,
 }
 

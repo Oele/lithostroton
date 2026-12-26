@@ -286,6 +286,51 @@ async fn creation_is_rate_limited_and_capped() {
     create(&lab, V1, "x").await;
 }
 
+#[tokio::test]
+async fn one_network_cannot_take_all_places() {
+    let lab = Lab::with(|c| c.rendezvous.max_sessions = 4).await;
+    let create_from = async |ip: &str| {
+        let headers = [
+            ("content-type", "application/json"),
+            ("x-test-client-ip", ip),
+        ];
+        let r = lab.send("POST", V1, &headers, r#"{"data":"x"}"#).await;
+        // a second between them, so that there is a newest
+        lab.clock.advance(Duration::from_secs(1));
+        r
+    };
+    let id = |r: &Resp| r.json()["id"].as_str().unwrap().to_owned();
+    let exists = async |id: &str| lab.get(&format!("{V1}/{id}")).await.status == StatusCode::OK;
+
+    let mut taken = Vec::new();
+    for ip in [
+        "2001:db8:1:1::1",
+        "2001:db8:1:2::1",
+        "2001:db8:1:3::1",
+        "2001:db8:1:4::1",
+    ] {
+        taken.push(id(&create_from(ip).await));
+    }
+    // more from the same network find no place
+    let r = create_from("2001:db8:1:5::1").await;
+    matrix_error(&r, StatusCode::TOO_MANY_REQUESTS, "M_LIMIT_EXCEEDED");
+    // others do, until all have the same share
+    let mut others = Vec::new();
+    for (ip, left) in [("192.0.2.1", 3), ("198.51.100.1", 2), ("2001:db8:2::1", 1)] {
+        let r = create_from(ip).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        others.push(id(&r));
+        for (i, id) in taken.iter().enumerate() {
+            assert_eq!(exists(id).await, i < left, "the newest gives way");
+        }
+    }
+    let r = create_from("203.0.113.1").await;
+    matrix_error(&r, StatusCode::TOO_MANY_REQUESTS, "M_LIMIT_EXCEEDED");
+    for id in &others {
+        assert!(exists(id).await);
+    }
+}
+
 // ---- MSC4108, 2024 revision ----
 
 fn common_headers(r: &Resp) -> String {

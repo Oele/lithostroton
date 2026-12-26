@@ -39,6 +39,7 @@ use crate::{
     error::retry_after,
     host::HostError,
     http_util::{Peer, http_date, matrix_error},
+    ratelimit::network_key,
     state::AppState,
 };
 
@@ -71,6 +72,8 @@ impl Prefix {
 
 struct Session {
     protocol: Protocol,
+    /// The network it was created from ([`network_key`]).
+    network: String,
     data: Vec<u8>,
     /// The revision: the MSC4388 `sequence_token`.
     seq: u64,
@@ -202,18 +205,46 @@ async fn may_create(state: &AppState, headers: &HeaderMap) -> Result<bool, Respo
     })
 }
 
+/// Makes room for a session from `network` when all places are taken: the network with the most
+/// sessions gives up its newest, so that nobody can keep the others out by taking all places
+/// from a few networks. Whether there is room: not if no network has more than its share.
+fn make_room(sessions: &mut HashMap<String, Session>, network: &str) -> bool {
+    let mut held: HashMap<&str, usize> = HashMap::new();
+    for s in sessions.values() {
+        *held.entry(&s.network).or_default() += 1;
+    }
+    let own = held.get(network).copied().unwrap_or(0);
+    let Some((most, _)) = held
+        .into_iter()
+        .max_by_key(|(_, n)| *n)
+        .filter(|(_, n)| *n > own + 1)
+    else {
+        return false;
+    };
+    let newest = sessions
+        .iter()
+        .filter(|(_, s)| s.network == most)
+        .max_by_key(|(_, s)| s.expires)
+        .map(|(id, _)| id.clone());
+    newest.is_some_and(|id| sessions.remove(&id).is_some())
+}
+
 /// Creates a session with its first payload; `Err` is the answer.
 fn create(
     state: &AppState,
+    peer: &Peer,
     protocol: Protocol,
     data: Vec<u8>,
 ) -> Result<(String, SystemTime, SystemTime, String), Response> {
     let now = state.now();
     let expires = now + state.config.rendezvous.lifetime;
+    let network = network_key(&peer.0);
     let mut sessions = state.rendezvous.lock();
     if sessions.len() >= state.config.rendezvous.max_sessions {
         sessions.retain(|_, s| s.expires > now);
-        if sessions.len() >= state.config.rendezvous.max_sessions {
+        if sessions.len() >= state.config.rendezvous.max_sessions
+            && !make_room(&mut sessions, network)
+        {
             tracing::warn!("rendezvous sessions at their cap");
             return Err(limited(Duration::from_secs(10)));
         }
@@ -224,6 +255,7 @@ fn create(
         id.clone(),
         Session {
             protocol,
+            network: network.to_owned(),
             data,
             seq: 1,
             etag: etag.clone(),
@@ -294,7 +326,7 @@ pub(crate) async fn create_4388(
     if data.len() > MAX_PAYLOAD {
         return too_large();
     }
-    match create(&state, Protocol::Msc4388, data.as_bytes().to_vec()) {
+    match create(&state, &peer, Protocol::Msc4388, data.as_bytes().to_vec()) {
         Ok((id, now, expires, _)) => Json(json!({
             "id": id,
             "sequence_token": "1",
@@ -534,7 +566,7 @@ pub(crate) async fn create_4108(
         Ok(d) => d,
         Err(r) => return r,
     };
-    match create(&state, Protocol::Msc4108, data) {
+    match create(&state, &peer, Protocol::Msc4108, data) {
         Ok((id, now, expires, etag)) => {
             let url = state.url(&format!("rendezvous/{id}"));
             let mut resp = (StatusCode::CREATED, Json(json!({ "url": url }))).into_response();

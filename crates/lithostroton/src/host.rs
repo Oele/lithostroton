@@ -193,7 +193,9 @@ pub trait Host: Send + Sync + 'static {
     /// deactivated or locked account), without saying which.
     ///
     /// For an unknown user, take about as long as for a known one (hash a dummy), so that
-    /// timing does not tell which users exist. Lithostroton rate-limits the calls.
+    /// timing does not tell which users exist. Lithostroton rate-limits the calls. A host with
+    /// a limit of its own on wrong passwords answers `None` over it, after as long, and does
+    /// not have the checks of one user wait for each other: either would tell too.
     async fn check_password(
         &self,
         username: &str,

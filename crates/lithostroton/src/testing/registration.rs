@@ -81,6 +81,7 @@ impl MemoryHost {
                 password: new.password,
                 display_name: None,
                 deactivated: false,
+                wrong_passwords: 0,
             },
         );
         Ok(User {

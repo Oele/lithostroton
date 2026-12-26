@@ -444,6 +444,7 @@ async fn verified_emails_share_a_password_limit_that_does_not_tell_their_owner()
     assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
     lab.clock.advance(Duration::from_secs(31));
 
+    let counted = lab.host.wrong_passwords(&lab.alice);
     // All of alice's addresses share one limit. Over it, even the right password is answered
     // as a wrong one, as for an unknown address over its own.
     for identifier in [ADDRESS, SECOND, ADDRESS] {
@@ -458,6 +459,8 @@ async fn verified_emails_share_a_password_limit_that_does_not_tell_their_owner()
         let r = guest.login("login", identifier, PASSWORD).await;
         same(&r, identifier, &unknown, UNKNOWN);
     }
+    // They do not reach the account, which a host may block after a number of wrong passwords.
+    assert_eq!(lab.host.wrong_passwords(&lab.alice), counted + 3);
     // and the username's limit is untouched by them
     let r = guest.login("login", "alice", "wrong password").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);

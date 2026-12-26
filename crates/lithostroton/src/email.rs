@@ -73,7 +73,8 @@ pub trait AccountEmail: Send + Sync {
     /// Rotate this opaque version atomically when changing a password or deactivating a user.
     /// Lithostroton also calls this with an address no account owns, and with a password
     /// that cannot match, so that sign-in by email takes as long for unknown addresses and
-    /// over its rate limit: take as long as for a wrong password of a known user.
+    /// over its rate limit: take as long as for a wrong password of a known user. A limit of
+    /// the host's own must not show here either, see [`crate::Host::check_password`].
     async fn check_password_versioned(
         &self,
         username: &str,

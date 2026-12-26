@@ -323,8 +323,9 @@ pub(crate) async fn login_submit(
     let identifier = verified_id.as_deref().unwrap_or(username);
     // All verified addresses of an account share one password-guess limit, apart from the
     // username's: if either answer showed the other's limit, it would tell which account
-    // owns an address. Over it an address is answered as a wrong password, after a check
-    // with a password that cannot match, which takes as long as a real one.
+    // owns an address. Over it an address is answered as a wrong password, after the check an
+    // unknown address gets, which takes as long as a real one. The account itself is left out:
+    // a host may count its wrong passwords too, and block it, or answer differently.
     let email_key = match (by_email, &verified_id) {
         (Some(_), Some(owner)) => Some(format!("email:{}", username_key(owner))),
         (Some((_, address)), None) => Some(format!("email:{}", address.to_ascii_lowercase())),
@@ -337,11 +338,11 @@ pub(crate) async fn login_submit(
         None => false,
     };
     let unmatchable;
-    let password = if over_limit {
+    let (identifier, password) = if over_limit {
         unmatchable = crate::crypto::random_secret();
-        &unmatchable
+        (username, unmatchable.as_str())
     } else {
-        password
+        (identifier, password)
     };
     // The generation of the account's browser sessions is read before its password is
     // checked: a password change that revokes them while this sign-in is checked revokes this

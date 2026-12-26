@@ -63,6 +63,7 @@ struct UserRec {
     password: String,
     display_name: Option<String>,
     deactivated: bool,
+    wrong_passwords: usize,
 }
 
 struct DeviceRec {
@@ -199,9 +200,19 @@ impl MemoryHost {
                 password: password.to_owned(),
                 display_name: None,
                 deactivated: false,
+                wrong_passwords: 0,
             },
         );
         id
+    }
+
+    /// How many wrong passwords were checked for a user, as a host with a limit of its own
+    /// would count them.
+    pub fn wrong_passwords(&self, user_id: &str) -> usize {
+        self.lock()
+            .users
+            .get(user_id)
+            .map_or(0, |u| u.wrong_passwords)
     }
 
     /// Stops offering [`AccountDeactivation`] (offered by default).
@@ -281,9 +292,10 @@ impl MemoryHost {
 
     fn password_and_version(&self, username: &str, password: &str) -> Option<(User, String)> {
         let id = self.user_id(username);
-        let s = self.lock();
-        let u = s.users.get(&id)?;
+        let mut s = self.lock();
+        let u = s.users.get_mut(&id)?;
         if u.deactivated || !crypto::ct_eq(u.password.as_bytes(), password.as_bytes()) {
+            u.wrong_passwords += 1;
             return None;
         }
         Some((

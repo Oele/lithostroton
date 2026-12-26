@@ -49,6 +49,44 @@ pub(crate) struct Limits {
     pub rendezvous_create: Limiter,
 }
 
+impl Limits {
+    fn prune(&self) {
+        // taken apart, so that a new limiter cannot be left out
+        let Limits {
+            mail_ip,
+            mail_recipient,
+            password_address,
+            password_user,
+            token,
+            registration,
+            device_authorization,
+            user_code,
+            account_creation,
+            revocation,
+            authorize,
+            rendezvous,
+            rendezvous_create,
+        } = self;
+        for limiter in [
+            mail_ip,
+            mail_recipient,
+            password_address,
+            password_user,
+            token,
+            registration,
+            device_authorization,
+            user_code,
+            account_creation,
+            revocation,
+            authorize,
+            rendezvous,
+            rendezvous_create,
+        ] {
+            limiter.prune();
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Poll {
     pub last: SystemTime,
@@ -112,10 +150,11 @@ impl Inner {
         format!("{}{rel}", self.issuer.path)
     }
 
-    /// Forgets the poll records of device codes that have expired, and the rendezvous
-    /// sessions that have.
+    /// Forgets the poll records of device codes that have expired, the rendezvous sessions
+    /// that have, and the rate limits nobody is held to any more.
     pub fn prune(&self) {
         let now = self.now();
+        self.limits.prune();
         self.rendezvous.prune(now);
         self.polls
             .lock()

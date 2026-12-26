@@ -7,15 +7,19 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use sha2::{Digest, Sha256};
+
 use crate::{clock::Clock, config::RateLimit};
 
-/// How many keys a limiter keeps before it drops the buckets that have refilled.
+/// How many keys a limiter keeps before it drops the buckets that have refilled without
+/// waiting for the next [`Limiter::prune`].
 const PRUNE_AT: usize = 10_000;
 
 pub(crate) struct Limiter {
     limit: RateLimit,
     clock: Clock,
-    buckets: Mutex<HashMap<String, Bucket>>,
+    /// By the SHA-256 of the key: a key may be what someone typed, of any length.
+    buckets: Mutex<HashMap<[u8; 32], Bucket>>,
 }
 
 struct Bucket {
@@ -56,6 +60,16 @@ impl Limiter {
         let _ = self.with_bucket(key, |tokens| (tokens - 1.0, true));
     }
 
+    /// Forgets the buckets that have refilled: a new one is the same.
+    pub fn prune(&self) {
+        let burst = f64::from(self.limit.burst.max(1));
+        let every = self.limit.every.as_secs_f64();
+        let now = self.clock.now();
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        buckets.retain(|_, b| refill(b, now, every, burst) < burst);
+        buckets.shrink_to_fit();
+    }
+
     /// Refills `key`'s bucket and applies `f` to its tokens; `f` gives the new count and whether
     /// the request may go ahead.
     fn with_bucket(&self, key: &str, f: impl FnOnce(f64) -> (f64, bool)) -> Result<(), Duration> {
@@ -69,7 +83,7 @@ impl Limiter {
         if buckets.len() >= PRUNE_AT {
             buckets.retain(|_, b| refill(b, now, every, burst) < burst);
         }
-        let b = buckets.entry(key.to_owned()).or_insert(Bucket {
+        let b = buckets.entry(Sha256::digest(key).into()).or_insert(Bucket {
             tokens: burst,
             at: now,
         });
@@ -149,6 +163,28 @@ mod tests {
         assert!(l.peek("a").is_err(), "the debt is paid first");
         *now.lock().unwrap() += Duration::from_secs(10);
         assert!(l.peek("a").is_ok());
+    }
+
+    #[test]
+    fn prune_forgets_only_refilled_buckets() {
+        let now = Arc::new(Mutex::new(SystemTime::UNIX_EPOCH));
+        let n = now.clone();
+        let clock = Clock::from_fn(move || *n.lock().unwrap());
+        let l = Limiter::new(RateLimit::new(2, Duration::from_secs(10)), clock);
+        let kept = || l.buckets.lock().unwrap().len();
+        assert!(l.check("once").is_ok());
+        assert!(l.check("twice").is_ok());
+        assert!(l.check("twice").is_ok());
+        l.prune();
+        assert_eq!(kept(), 2);
+        *now.lock().unwrap() += Duration::from_secs(10);
+        l.prune();
+        assert_eq!(kept(), 1);
+        assert!(l.check("twice").is_ok());
+        assert!(l.check("twice").is_err(), "pruning gives no tokens back");
+        *now.lock().unwrap() += Duration::from_secs(20);
+        l.prune();
+        assert_eq!(kept(), 0);
     }
 
     #[test]

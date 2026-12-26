@@ -19,7 +19,7 @@
 #![allow(clippy::result_large_err)]
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::Mutex,
     time::{Duration, SystemTime},
 };
@@ -88,15 +88,111 @@ struct Session {
 
 /// The rendezvous sessions of this process.
 #[derive(Default)]
-pub(crate) struct Sessions(Mutex<HashMap<String, Session>>);
+pub(crate) struct Sessions(Mutex<Places>);
 
 impl Sessions {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Session>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Places> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn prune(&self, now: SystemTime) {
-        self.lock().retain(|_, s| s.expires > now);
+        self.lock().prune(now);
+    }
+}
+
+/// The sessions, and who has how many of them. Whoever keeps all places taken has this looked
+/// at with every request, under the lock: nothing here but [`Places::prune`] goes over all
+/// sessions.
+#[derive(Default)]
+struct Places {
+    /// By ID, each with its number in `order`.
+    sessions: HashMap<String, (u64, Session)>,
+    /// The IDs in the order of creation, which is also that of expiry.
+    order: BTreeMap<u64, String>,
+    /// The numbers in `order` of each network's sessions.
+    networks: HashMap<String, BTreeSet<u64>>,
+    /// The networks by how many sessions they have.
+    sizes: BTreeSet<(usize, String)>,
+    created: u64,
+}
+
+impl Places {
+    fn len(&self) -> usize {
+        self.sessions.len()
+    }
+
+    fn get(&self, id: &str) -> Option<&Session> {
+        self.sessions.get(id).map(|(_, s)| s)
+    }
+
+    fn get_mut(&mut self, id: &str) -> Option<&mut Session> {
+        self.sessions.get_mut(id).map(|(_, s)| s)
+    }
+
+    /// Adds a session under an ID that is not in use.
+    fn insert(&mut self, id: String, session: Session) {
+        self.created += 1;
+        let number = self.created;
+        self.of_network(&session.network, |held| held.insert(number));
+        self.order.insert(number, id.clone());
+        self.sessions.insert(id, (number, session));
+    }
+
+    fn remove(&mut self, id: &str) {
+        if let Some((number, session)) = self.sessions.remove(id) {
+            self.order.remove(&number);
+            self.of_network(&session.network, |held| held.remove(&number));
+        }
+    }
+
+    /// Changes what a network has, and its place in `sizes` with it.
+    fn of_network(&mut self, network: &str, change: impl FnOnce(&mut BTreeSet<u64>) -> bool) {
+        let mut held = self.networks.remove(network).unwrap_or_default();
+        self.sizes.remove(&(held.len(), network.to_owned()));
+        change(&mut held);
+        if !held.is_empty() {
+            self.sizes.insert((held.len(), network.to_owned()));
+            self.networks.insert(network.to_owned(), held);
+        }
+    }
+
+    fn prune(&mut self, now: SystemTime) {
+        let expired: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, (_, s))| s.expires <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            self.remove(&id);
+        }
+    }
+
+    /// Makes room for a session from `network` when all places are taken: by the oldest, if it
+    /// has expired. Otherwise the network with the most sessions gives up its newest, so that
+    /// nobody can keep the others out by taking all places from a few networks. Whether there
+    /// is room: not if no network has more than its share.
+    fn make_room(&mut self, network: &str, now: SystemTime) -> bool {
+        let oldest = self.order.values().next();
+        let id = match oldest.filter(|id| self.get(id).is_some_and(|s| s.expires <= now)) {
+            Some(id) => id,
+            None => {
+                let own = self.networks.get(network).map_or(0, BTreeSet::len);
+                let Some(id) = self
+                    .sizes
+                    .last()
+                    .filter(|(most, _)| *most > own + 1)
+                    .and_then(|(_, network)| self.networks.get(network)?.last())
+                    .and_then(|newest| self.order.get(newest))
+                else {
+                    return false;
+                };
+                id
+            }
+        }
+        .clone();
+        self.remove(&id);
+        true
     }
 }
 
@@ -205,30 +301,6 @@ async fn may_create(state: &AppState, headers: &HeaderMap) -> Result<bool, Respo
     })
 }
 
-/// Makes room for a session from `network` when all places are taken: the network with the most
-/// sessions gives up its newest, so that nobody can keep the others out by taking all places
-/// from a few networks. Whether there is room: not if no network has more than its share.
-fn make_room(sessions: &mut HashMap<String, Session>, network: &str) -> bool {
-    let mut held: HashMap<&str, usize> = HashMap::new();
-    for s in sessions.values() {
-        *held.entry(&s.network).or_default() += 1;
-    }
-    let own = held.get(network).copied().unwrap_or(0);
-    let Some((most, _)) = held
-        .into_iter()
-        .max_by_key(|(_, n)| *n)
-        .filter(|(_, n)| *n > own + 1)
-    else {
-        return false;
-    };
-    let newest = sessions
-        .iter()
-        .filter(|(_, s)| s.network == most)
-        .max_by_key(|(_, s)| s.expires)
-        .map(|(id, _)| id.clone());
-    newest.is_some_and(|id| sessions.remove(&id).is_some())
-}
-
 /// Creates a session with its first payload; `Err` is the answer.
 fn create(
     state: &AppState,
@@ -240,14 +312,9 @@ fn create(
     let expires = now + state.config.rendezvous.lifetime;
     let network = network_key(&peer.0);
     let mut sessions = state.rendezvous.lock();
-    if sessions.len() >= state.config.rendezvous.max_sessions {
-        sessions.retain(|_, s| s.expires > now);
-        if sessions.len() >= state.config.rendezvous.max_sessions
-            && !make_room(&mut sessions, network)
-        {
-            tracing::warn!("rendezvous sessions at their cap");
-            return Err(limited(Duration::from_secs(10)));
-        }
+    if sessions.len() >= state.config.rendezvous.max_sessions && !sessions.make_room(network, now) {
+        tracing::warn!("rendezvous sessions at their cap");
+        return Err(limited(Duration::from_secs(10)));
     }
     let id = crypto::random_id();
     let etag = new_etag();
@@ -768,6 +835,85 @@ pub(crate) async fn cors_4108(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What [`Places`] keeps beside the sessions says the same as the sessions do, whatever
+    /// comes and goes.
+    #[test]
+    fn places_add_up() {
+        const MOST: usize = 40;
+        let start = SystemTime::UNIX_EPOCH;
+        let mut places = Places::default();
+        // a fixed sequence that looks random (a linear congruential generator)
+        let mut seed: u64 = 1;
+        let mut random = |below: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % below
+        };
+        let (mut refused, mut gave_way) = (0, 0);
+        for step in 0..5000_u64 {
+            let now = start + Duration::from_secs(step);
+            match random(10) {
+                0 => {
+                    let some = places.order.values().nth(random(MOST as u64) as usize);
+                    if let Some(id) = some.cloned() {
+                        places.remove(&id);
+                        assert!(places.get(&id).is_none());
+                    }
+                }
+                1 if step % 7 == 0 => {
+                    places.prune(now);
+                    assert!(places.sessions.values().all(|(_, s)| s.expires > now));
+                }
+                _ => {
+                    // the first networks ask far more often than the last
+                    let network = format!("net{}", random(12) * random(12) / 12);
+                    let mut held: HashMap<&str, usize> = HashMap::new();
+                    for (_, s) in places.sessions.values() {
+                        *held.entry(&s.network).or_default() += 1;
+                    }
+                    let own = held.get(network.as_str()).copied().unwrap_or(0);
+                    let most = held.values().copied().max().unwrap_or(0);
+                    let full = places.len() >= MOST;
+                    let expired = places.sessions.values().any(|(_, s)| s.expires <= now);
+                    let room = !full || places.make_room(&network, now);
+                    assert_eq!(room, !full || expired || most > own + 1);
+                    if !room {
+                        refused += 1;
+                        continue;
+                    }
+                    gave_way += usize::from(full && !expired);
+                    let session = Session {
+                        protocol: Protocol::Msc4388,
+                        network,
+                        data: Vec::new(),
+                        seq: 1,
+                        etag: String::new(),
+                        modified: now,
+                        expires: now + Duration::from_secs(300),
+                        txns: HashMap::new(),
+                        txn_order: VecDeque::new(),
+                    };
+                    places.insert(step.to_string(), session);
+                }
+            }
+            assert!(places.len() <= MOST);
+            assert_eq!(places.order.len(), places.len());
+            let mut networks: HashMap<String, BTreeSet<u64>> = HashMap::new();
+            for (id, (number, s)) in &places.sessions {
+                assert_eq!(places.order.get(number), Some(id));
+                networks
+                    .entry(s.network.clone())
+                    .or_default()
+                    .insert(*number);
+            }
+            assert_eq!(places.networks, networks);
+            let sizes = networks.into_iter().map(|(n, held)| (held.len(), n));
+            assert_eq!(places.sizes, sizes.collect());
+        }
+        assert!(refused > 0 && gave_way > 0, "{refused} {gave_way}");
+    }
 
     #[test]
     fn opaque_ids() {

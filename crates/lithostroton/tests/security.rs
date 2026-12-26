@@ -174,6 +174,45 @@ async fn codes_work_once_and_a_replay_ends_the_session() {
 }
 
 #[tokio::test]
+async fn a_code_used_twice_at_the_same_time_leaves_no_session() {
+    use tower::ServiceExt;
+
+    let lab = Lab::new().await;
+    let client_id = lab.register_web().await;
+    let (code, pkce) = fresh_code(&lab, &client_id).await;
+    let mut config = Config::new(ISSUER.parse().unwrap(), "example.org");
+    config.clock = lab.clock.clock();
+    let slow = Embedded::start(
+        config,
+        lab.host.clone(),
+        Arc::new(SlowStore(lab.store.clone())),
+    )
+    .await
+    .unwrap();
+    let body = form(&[
+        ("grant_type", "authorization_code"),
+        ("code", &code),
+        ("client_id", &client_id),
+        ("redirect_uri", WEB_REDIRECT),
+        ("code_verifier", &pkce.verifier),
+    ]);
+    let uses: Vec<_> = (0..2)
+        .map(|_| {
+            let request = http::Request::post("/oauth2/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(body.clone()))
+                .unwrap();
+            tokio::spawn(slow.router().oneshot(request))
+        })
+        .collect();
+    for r in uses {
+        let status = r.await.unwrap().unwrap().status();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    assert!(lab.host.device_ids(&lab.alice).is_empty());
+}
+
+#[tokio::test]
 async fn codes_expire() {
     let lab = Lab::new().await;
     let client_id = lab.register_web().await;
@@ -687,7 +726,7 @@ async fn user_code_guessing_is_rate_limited() {
 }
 
 /// A store whose reads take a while, as a database's do.
-struct SlowStore(MemoryStore);
+struct SlowStore(Arc<MemoryStore>);
 
 #[async_trait::async_trait]
 impl Store for SlowStore {
@@ -733,7 +772,7 @@ async fn user_codes_guessed_at_the_same_time_all_count() {
     let embedded = Embedded::start(
         Config::new(ISSUER.parse().unwrap(), "example.org"),
         Arc::new(MemoryHost::new("example.org", Clock::system())),
-        Arc::new(SlowStore(MemoryStore::new())),
+        Arc::new(SlowStore(Arc::new(MemoryStore::new()))),
     )
     .await
     .unwrap();

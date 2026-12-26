@@ -28,7 +28,6 @@ use crate::{
 
 const KIND_REQUEST: &str = "authorization";
 pub(crate) const KIND_CODE: &str = "code";
-pub(crate) const KIND_CODE_USED: &str = "code_used";
 
 /// The longest query string the authorization endpoint reads.
 const MAX_QUERY: usize = 8 * 1024;
@@ -69,13 +68,9 @@ pub(crate) struct CodeGrant {
     pub generation: Option<String>,
     #[serde(default)]
     pub credential_version: Option<String>,
-}
-
-/// What became of an exchanged code: the session it made, ended if the code comes again.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct CodeUsed {
-    pub user_id: String,
-    pub device_id: String,
+    /// It was exchanged, or is being: the session it made ends if the code comes again.
+    #[serde(default)]
+    pub used: bool,
 }
 
 /// A redirect to the client with the response parameters, `state` and `iss` added.
@@ -582,6 +577,7 @@ async fn issue_code(
         user_id: session.user_id.clone(),
         generation: session.generation.clone(),
         credential_version: session.credential_version.clone(),
+        used: false,
     };
     let expires = state.now() + state.config.lifetimes.authorization_code;
     loop {

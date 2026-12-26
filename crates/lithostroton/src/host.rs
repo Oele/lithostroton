@@ -87,8 +87,10 @@ pub enum TokenStatus {
     /// holds a token that should be gone: Lithostroton ends the session
     /// ([`Host::end_session`]), as the specification recommends.
     ///
-    /// A host that does not remember replaced tokens reports them as [`TokenStatus::Unknown`]
-    /// instead, and the session survives a replay.
+    /// RFC 9700 section 4.14.2 asks for this with public clients, which all of Lithostroton's
+    /// are. For a short while after the refresh a host may report [`TokenStatus::Unknown`]
+    /// instead, as two parts of an app can refresh at the same time. With a host that never
+    /// reports it, the session survives a replay.
     Replaced { session: Session },
     /// Not a token of this homeserver, expired, or of a session that has ended.
     Unknown,

@@ -11,7 +11,7 @@ use http::{HeaderMap, HeaderValue, header};
 use serde_json::json;
 
 use crate::{
-    authorize::{CodeGrant, CodeUsed, KIND_CODE, KIND_CODE_USED},
+    authorize::{CodeGrant, KIND_CODE},
     client::{self, Client, GRANT_AUTHORIZATION_CODE, GRANT_DEVICE_CODE, GRANT_REFRESH_TOKEN},
     crypto, device,
     error::OAuthError,
@@ -144,24 +144,87 @@ async fn authorization_code(
         return Err(OAuthError::invalid_request("code is required"));
     };
     let key = crypto::secret_key(code);
-    // Taken, so that it works once: a code that fails a check below is gone too, and its
-    // verifier cannot be guessed at.
-    let Some(grant) = state.store.take::<CodeGrant>(KIND_CODE, &key).await? else {
-        // A code that was exchanged before: whoever has it now may not be the client, so the
-        // session it made ends (RFC 6749 section 4.1.2).
-        if let Some(used) = state.store.take::<CodeUsed>(KIND_CODE_USED, &key).await? {
-            tracing::warn!(
-                user_id = %used.user_id,
-                device_id = %used.device_id,
-                "an authorization code was used twice: ending the session it made"
-            );
-            state
-                .host
-                .end_session(&used.user_id, &used.device_id)
-                .await?;
+    let grant = use_code(state, &key).await?;
+    let tokens = match exchange_code(state, client, params, &grant).await {
+        Ok(tokens) => tokens,
+        Err(e) => {
+            // A code that failed a check is gone, and its verifier cannot be guessed at. It made
+            // no session that a next use would have to end.
+            if let Err(e) = state.store.delete(KIND_CODE, &key).await {
+                tracing::warn!(error = %e, "a refused authorization code was not deleted");
+            }
+            return Err(e);
         }
-        return Err(OAuthError::invalid_grant("the code is not valid"));
     };
+    // Used again while the session was being made: that use found no session to end yet.
+    if state
+        .store
+        .get::<CodeGrant>(KIND_CODE, &key)
+        .await?
+        .is_none()
+    {
+        state
+            .host
+            .end_session(&grant.user_id, &grant.device_id)
+            .await?;
+        return Err(OAuthError::invalid_grant("the code is not valid"));
+    }
+    tracing::info!(
+        client_id = %client.client_id,
+        user_id = %grant.user_id,
+        device_id = %grant.device_id,
+        "authorization code exchanged"
+    );
+    Ok((tokens, grant.scope))
+}
+
+/// Marks a code as used, so that it works once, and gives its grant. The mark is on the code's
+/// own entry: at no moment is the code unknown to a second use.
+async fn use_code(state: &AppState, key: &str) -> Result<CodeGrant, OAuthError> {
+    let invalid = || OAuthError::invalid_grant("the code is not valid");
+    loop {
+        let Some(read) = state.store.get::<CodeGrant>(KIND_CODE, key).await? else {
+            return Err(invalid());
+        };
+        if read.value.used {
+            // Whoever has the code now may not be the client, so the session it made ends
+            // (RFC 6749 section 4.1.2). Taken, so that this happens once.
+            if let Some(used) = state.store.take::<CodeGrant>(KIND_CODE, key).await? {
+                tracing::warn!(
+                    user_id = %used.user_id,
+                    device_id = %used.device_id,
+                    "an authorization code was used twice: ending the session it made"
+                );
+                state
+                    .host
+                    .end_session(&used.user_id, &used.device_id)
+                    .await?;
+            }
+            return Err(invalid());
+        }
+        let grant = CodeGrant {
+            used: true,
+            ..read.value
+        };
+        let expires = state.now() + state.config.lifetimes.authorization_code;
+        if state
+            .store
+            .replace(KIND_CODE, key, &read.raw, &grant, Some(expires))
+            .await?
+        {
+            return Ok(grant);
+        }
+        // another use of the code came first: this one is the second
+    }
+}
+
+/// Checks the request against the code's grant and creates the session.
+async fn exchange_code(
+    state: &AppState,
+    client: &Client,
+    params: &Params,
+    grant: &CodeGrant,
+) -> Result<Tokens, OAuthError> {
     if !crypto::ct_eq(grant.client_id.as_bytes(), client.client_id.as_bytes()) {
         return Err(OAuthError::invalid_grant(
             "the code was issued to another client",
@@ -185,7 +248,7 @@ async fn authorization_code(
             "the code_verifier does not match",
         ));
     }
-    let tokens = start_session(
+    start_session(
         state,
         client,
         &grant.user_id,
@@ -194,23 +257,7 @@ async fn authorization_code(
         grant.generation.as_deref(),
         grant.credential_version.as_deref(),
     )
-    .await?;
-    let used = CodeUsed {
-        user_id: grant.user_id.clone(),
-        device_id: grant.device_id.clone(),
-    };
-    let expires = state.now() + state.config.lifetimes.authorization_code;
-    state
-        .store
-        .insert(KIND_CODE_USED, &key, &used, Some(expires))
-        .await?;
-    tracing::info!(
-        client_id = %client.client_id,
-        user_id = %grant.user_id,
-        device_id = %grant.device_id,
-        "authorization code exchanged"
-    );
-    Ok((tokens, grant.scope))
+    .await
 }
 
 /// Creates the session of a grant, for a user who may still sign in.

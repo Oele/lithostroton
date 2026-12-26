@@ -27,8 +27,7 @@
 //! | `browser_session` | a signed-in browser                          | browser session ttl |
 //! | `browser_epoch`   | per-user browser revocation generation       | until deleted       |
 //! | `authorization`   | an authorization request awaiting the user  | 30 minutes          |
-//! | `code`            | an authorization code                        | code ttl            |
-//! | `code_used`       | a code that was exchanged (replay detection) | code ttl            |
+//! | `code`            | an authorization code, also once exchanged (replay detection) | code ttl, again once exchanged |
 //! | `device_grant`    | a device authorization request               | device code ttl     |
 //! | `user_code`       | device grant by user code                    | device code ttl     |
 //! | `registration_captcha` | browser-bound proof for one sign-up    | ten minutes, or until the last code it sent expires |

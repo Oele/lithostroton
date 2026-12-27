@@ -36,9 +36,18 @@ pub(crate) struct BrowserSession {
     pub(crate) generation: Option<String>,
     #[serde(default)]
     pub(crate) credential_version: Option<String>,
+    /// The session began with the registration of the account.
+    #[serde(default)]
+    pub(crate) registered: bool,
 }
 
 impl BrowserSession {
+    /// Whether the account was created for this authorization request: its consent page is the
+    /// first the user sees after the registration form.
+    pub fn registered_for(&self, request: &str) -> bool {
+        self.registered && self.authenticated_for.as_deref() == Some(request)
+    }
+
     fn valid_in(&self, epoch: Option<&Epoch>) -> bool {
         match epoch {
             None => self.generation.is_none(),
@@ -136,12 +145,39 @@ pub(crate) async fn start(
     user_id: &str,
     authenticated_for: Option<&str>,
 ) -> Result<HeaderValue, OAuthError> {
-    let version = match state.host.account_email() {
+    let session = new(state, user_id, authenticated_for).await?;
+    save(state, &session).await
+}
+
+/// Starts the first session of an account that was just created.
+pub(crate) async fn start_registered(
+    state: &AppState,
+    user_id: &str,
+    authenticated_for: Option<&str>,
+) -> Result<HeaderValue, OAuthError> {
+    let mut session = new(state, user_id, authenticated_for).await?;
+    session.registered = true;
+    save(state, &session).await
+}
+
+/// A session with the account's generation and credential version of now.
+async fn new(
+    state: &AppState,
+    user_id: &str,
+    authenticated_for: Option<&str>,
+) -> Result<BrowserSession, OAuthError> {
+    let credential_version = match state.host.account_email() {
         Some(mail) => mail.credential_version(user_id).await?,
         None => None,
     };
-    let generation = generation(state, user_id).await?;
-    start_versioned(state, user_id, generation, version, authenticated_for).await
+    Ok(BrowserSession {
+        user_id: user_id.to_owned(),
+        authenticated_for: authenticated_for.map(str::to_owned),
+        authenticated_at: state.unix(),
+        generation: generation(state, user_id).await?,
+        credential_version,
+        registered: false,
+    })
 }
 
 /// Starts a session with the generation and credential version of its sign-in. A password
@@ -154,14 +190,19 @@ pub(crate) async fn start_versioned(
     credential_version: Option<String>,
     authenticated_for: Option<&str>,
 ) -> Result<HeaderValue, OAuthError> {
-    let ttl = state.config.lifetimes.browser_session;
     let session = BrowserSession {
         user_id: user_id.to_owned(),
         authenticated_for: authenticated_for.map(str::to_owned),
         authenticated_at: state.unix(),
         generation,
         credential_version,
+        registered: false,
     };
+    save(state, &session).await
+}
+
+async fn save(state: &AppState, session: &BrowserSession) -> Result<HeaderValue, OAuthError> {
+    let ttl = state.config.lifetimes.browser_session;
     loop {
         let id = crypto::random_secret();
         if state
@@ -169,7 +210,7 @@ pub(crate) async fn start_versioned(
             .insert(
                 KIND,
                 &crypto::secret_key(&id),
-                &session,
+                session,
                 Some(state.now() + ttl),
             )
             .await?

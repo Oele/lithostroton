@@ -19,6 +19,7 @@ use crate::{
     error::OAuthError,
     form::Params,
     http_util::{Csrf, Peer, check_form, see_other},
+    lang::t,
     login::{Next, bad_form, bad_form_back, host_failed, is_ref, oauth_failed, unavailable},
     pages::{self, Back, Page, esc, hidden},
     scope::{self, MatrixScope},
@@ -130,10 +131,11 @@ fn bad_request_page(state: &AppState, problem: &str) -> Response {
     pages::error(
         state,
         StatusCode::BAD_REQUEST,
-        "This sign-in request is not valid",
-        &format!(
+        t!("This sign-in request is not valid"),
+        &t!(
             "{problem} Go back to the application and start signing in again. If this keeps \
-             happening, the application has a problem that its developers need to fix."
+             happening, the application has a problem that its developers need to fix.",
+            problem = problem
         ),
     )
 }
@@ -149,40 +151,43 @@ pub(crate) async fn authorize(
         return pages::error(
             &state,
             StatusCode::TOO_MANY_REQUESTS,
-            "Too many sign-in attempts",
-            "Wait a minute, then go back to the application and start again.",
+            t!("Too many sign-in attempts"),
+            t!("Wait a minute, then go back to the application and start again."),
         );
     }
     let query = query.unwrap_or_default();
     if query.len() > MAX_QUERY {
-        return bad_request_page(&state, "The request is too long.");
+        return bad_request_page(&state, t!("The request is too long."));
     }
     let Ok(params) = Params::parse(query.as_bytes()) else {
-        return bad_request_page(&state, "A parameter of the request appears twice.");
+        return bad_request_page(&state, t!("A parameter of the request appears twice."));
     };
 
     // First the client and its redirect URI: until both are right, nothing goes back to it.
     let Some(client_id) = params.get("client_id") else {
-        return bad_request_page(&state, "The application did not say who it is (client_id).");
+        return bad_request_page(
+            &state,
+            t!("The application did not say who it is (client_id)."),
+        );
     };
     let client = match client::find(&state, client_id).await {
         Ok(Some(c)) => c,
         Ok(None) => {
-            return bad_request_page(&state, "The application is not registered here.");
+            return bad_request_page(&state, t!("The application is not registered here."));
         }
         Err(_) => return unavailable(&state),
     };
     let Some(redirect_uri) = params.get("redirect_uri") else {
         return bad_request_page(
             &state,
-            "The application did not say where to return (redirect_uri).",
+            t!("The application did not say where to return (redirect_uri)."),
         );
     };
     if !client.match_redirect_uri(redirect_uri) {
         tracing::info!(client_id = %client.client_id, "authorization request with an unregistered redirect URI");
         return bad_request_page(
             &state,
-            "The application asked to return to an address it did not register.",
+            t!("The application asked to return to an address it did not register."),
         );
     }
 
@@ -389,51 +394,81 @@ pub(crate) async fn consent_form(
         }
     }
     let body = format!(
-        "{whoami}<p>An application asks to use your Matrix account.</p>\n{card}\
-         <h2>If you allow it, the application can</h2>\n\
-         <ul><li>read and send your messages, and everything else your account can do on \
-         {server}, for as long as you stay signed in to it,</li>\n\
-         <li>as a new session with the device ID <strong class=\"uri\">{device}</strong>.</li></ul>\n\
-         {replace}{admin_warning}\
-         <p>Only allow it if you just started signing in to this application yourself.</p>\n\
+        "{who}{card}<p>{can}</p>\n{replace}{admin_warning}<p>{only}</p>\n\
          <div class=\"actions\">\n\
          <form method=\"post\" action=\"{action}\">{csrf}{req}{allow}{confirmation}\
          <button type=\"submit\">{button}</button></form>\n\
          <form method=\"post\" action=\"{action}\">{csrf}{req}{deny}\
-         <button type=\"submit\" class=\"secondary\">Deny</button></form>\n</div>\n",
-        whoami = pages::signed_in_as(
-            &current.user.user_id,
-            &state.path("logout"),
-            &csrf.token(&state, "logout"),
-            &next.encode()
-        ),
-        card = pages::client_card(&state, &client, Some(&request.redirect_uri)),
-        server = esc(&state.config.server_name),
-        device = esc(&request.device_id),
-        replace = if existing {
-            "<p class=\"alert\">You already have a session with this device ID. Allowing this \
-             signs that session out and gives its device to this application.</p>\n"
+         <button type=\"submit\" class=\"secondary\">{cancel}</button></form>\n</div>\n\
+         <p class=\"note\">{listed}</p>\n",
+        // the first page after the registration form says that the account is there; else who is
+        // signed in, who may be another user of this browser
+        who = if current.session.registered_for(&id) {
+            format!(
+                "<p role=\"status\">{}</p>\n",
+                t!(
+                    "Your account <strong class=\"uri\">{user}</strong> has been created. The \
+                     last step is signing in to the app; you can also do that later.",
+                    user = esc(&current.user.user_id)
+                )
+            )
         } else {
-            ""
+            pages::signed_in_as(
+                &current.user.user_id,
+                &state.path("logout"),
+                &csrf.token(&state, "logout"),
+                &next.encode(),
+            )
+        },
+        card = pages::client_card(&state, &client, Some(&request.redirect_uri)),
+        can = t!(
+            "The app can then read and send your messages, and do everything else your account \
+             can do on {server}, until you sign out of it.",
+            server = esc(&state.config.server_name)
+        ),
+        only = t!(
+            "Do this only if you just started signing in to this app yourself. If someone sent \
+             you a link to this page, cancel."
+        ),
+        cancel = t!("Cancel"),
+        listed = t!(
+            "The list of your sessions will show it with the device ID <span \
+             class=\"uri\">{device}</span>.",
+            device = esc(&request.device_id)
+        ),
+        replace = if existing {
+            format!(
+                "<p class=\"alert\">{}</p>\n",
+                t!(
+                    "You already have a session with the same device ID. Signing in ends that \
+                     session, and this app takes its place."
+                )
+            )
+        } else {
+            String::new()
         },
         action = esc(&state.path("consent")),
-        admin_warning = if admin { crate::admin::WARNING } else { "" },
+        admin_warning = if admin {
+            crate::admin::warning()
+        } else {
+            String::new()
+        },
         confirmation = if admin {
             crate::admin::confirmation(&state, &csrf, &id, &current.user.user_id)
         } else {
             String::new()
         },
         button = if admin {
-            "Allow administrator access"
+            t!("Allow administrator access")
         } else {
-            "Allow"
+            t!("Sign in")
         },
         csrf = hidden("csrf", &csrf.token(&state, "consent")),
         req = hidden("req", &id),
         allow = hidden("action", "allow"),
         deny = hidden("action", "deny"),
     );
-    let mut page = Page::new("Allow access to your account?", body).cookie(csrf.set);
+    let mut page = Page::new(t!("Sign in to this app?"), body).cookie(csrf.set);
     page.forms_redirect_out = true;
     page.render(&state)
 }
@@ -442,8 +477,8 @@ fn expired_page(state: &AppState) -> Response {
     pages::error(
         state,
         StatusCode::NOT_FOUND,
-        "This sign-in request has expired",
-        "Go back to the application and start signing in again.",
+        t!("This sign-in request has expired"),
+        t!("Go back to the application and start signing in again."),
     )
 }
 
@@ -463,7 +498,7 @@ pub(crate) async fn consent_submit(
         let request = Next::Authorize(id.to_owned());
         return bad_form_back(
             &state,
-            Back::to(&state, &request, "Back to the application's request"),
+            Back::to(&state, &request, t!("Back to the application's request")),
         );
     }
     let current = match session::current(&state, &headers).await {

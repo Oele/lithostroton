@@ -11,6 +11,7 @@ use crate::{
     form::Params,
     host::HostError,
     http_util::{Csrf, Peer, check_form, see_other},
+    lang::t,
     login::{AccountPage, Next, bad_form_back, unavailable},
     pages::{self, Back, FormError, Page, esc, field, form_alert, hidden},
     session::{self, Current},
@@ -100,6 +101,7 @@ pub trait AccountEmail: Send + Sync {
     /// Queue the verification message. For an existing account, bind the code digest
     /// to the user and address with its expiry, replacing any previous proof for the
     /// same pair. For registration, the calling registration flow handles the proof.
+    /// [`crate::page_language`] is the language of the page that asked for it.
     async fn enqueue_verification(
         &self,
         address: &str,
@@ -125,6 +127,7 @@ pub trait AccountEmail: Send + Sync {
     /// and keep SMTP delivery off the request path. Only an active, verified owner may
     /// receive a code. Bind the digest to that account, address and current credentials
     /// before delivery; replace previous reset codes for that account.
+    /// [`crate::page_language`] is the language of the page that asked for it.
     async fn enqueue_reset(&self, address: &str, code: &EmailCode) -> Result<(), HostError>;
 
     /// Atomically claim this live reset code once and return the active user's full ID.
@@ -292,17 +295,19 @@ fn address_page(
     // the fields of each form have IDs of their own: `<form>-current`, `<form>-address`
     let password = |form: &str| {
         format!(
-            "<label for=\"{form}-current\">Current password</label>\n\
+            "<label for=\"{form}-current\">{}</label>\n\
              <input type=\"password\" id=\"{form}-current\" name=\"current\" \
              autocomplete=\"current-password\" required{}>\n",
+            t!("Current password"),
             attrs(form, "current", false)
         )
     };
     let address = |form: &str| {
         format!(
-            "<label for=\"{form}-address\">Email address</label>\n\
+            "<label for=\"{form}-address\">{}</label>\n\
              <input type=\"email\" id=\"{form}-address\" name=\"address\"{} autocomplete=\"email\" \
              required{}>\n",
+            t!("Email address"),
             Answer::value(answer, form),
             attrs(form, "address", true)
         )
@@ -310,17 +315,21 @@ fn address_page(
     let sent = sent_to
         .map(|a| {
             format!(
-                "<p role=\"status\" id=\"{VERIFY_SENT}\">Check the inbox of <strong>{}</strong> \
-                 for a verification code, and enter it below.</p>\n",
-                esc(a)
+                "<p role=\"status\" id=\"{VERIFY_SENT}\">{}</p>\n",
+                t!(
+                    "Check the inbox of <strong>{address}</strong> for a verification code, and \
+                     enter it below.",
+                    address = esc(a)
+                )
             )
         })
         .unwrap_or_default();
     let remove = if addresses.is_empty() {
         // a refused removal of the last address, removed meanwhile, still shows its error
         format!(
-            "{}<p>You have no verified email addresses.</p>",
-            alert("remove")
+            "{}<p>{}</p>",
+            alert("remove"),
+            t!("You have no verified email addresses.")
         )
     } else {
         let chosen = refused
@@ -339,25 +348,34 @@ fn address_page(
             .collect();
         format!(
             "{}<form method=\"post\" action=\"{path}\">{token}{}\n\
-            <label for=\"remove-address\">Verified email addresses</label>\n\
+            <label for=\"remove-address\">{}</label>\n\
             <select id=\"remove-address\" name=\"address\" required{}>{options}</select>\n\
-            {}<div class=\"actions\"><button type=\"submit\">Remove selected address</button></div></form>",
+            {}<div class=\"actions\"><button type=\"submit\">{}</button></div></form>",
             alert("remove"),
             hidden("action", "remove"),
+            t!("Verified email addresses"),
             attrs("remove", "address", true),
             password("remove"),
+            t!("Remove selected address"),
         )
     };
     let body = format!(
-        "<h2>Your addresses</h2>\n{remove}\n\
-         <h2>Add an address</h2><p>A verified address lets you sign in and recover your account.</p>\n\
+        "<h2>{yours}</h2>\n{remove}\n\
+         <h2>{add}</h2><p>{add_help}</p>\n\
          {send_alert}<form method=\"post\" action=\"{path}\">{token}{send}{send_address}{send_password}\
-         <div class=\"actions\"><button type=\"submit\">Send verification code</button></div></form>\n\
-         <h2>Verify an address</h2>{verify_alert}{sent}<form method=\"post\" action=\"{path}\">{token}{verify}{verify_address}\
-         <label for=\"verify-code\">Verification code</label>\n\
+         <div class=\"actions\"><button type=\"submit\">{send_button}</button></div></form>\n\
+         <h2>{verify_heading}</h2>{verify_alert}{sent}<form method=\"post\" action=\"{path}\">{token}{verify}{verify_address}\
+         <label for=\"verify-code\">{code_label}</label>\n\
          <input type=\"text\" id=\"verify-code\" name=\"code\" autocomplete=\"one-time-code\" \
          autocapitalize=\"none\" spellcheck=\"false\" required{code_attrs}>\n\
-         {verify_password}<div class=\"actions\"><button type=\"submit\">Verify email address</button></div></form>",
+         {verify_password}<div class=\"actions\"><button type=\"submit\">{verify_button}</button></div></form>",
+        yours = t!("Your addresses"),
+        add = t!("Add an address"),
+        add_help = t!("A verified address lets you sign in and recover your account."),
+        send_button = t!("Send verification code"),
+        verify_heading = t!("Verify an address"),
+        code_label = t!("Verification code"),
+        verify_button = t!("Verify email address"),
         send_alert = alert("send"),
         send = hidden("action", "send"),
         send_address = address("send"),
@@ -371,7 +389,7 @@ fn address_page(
         },
         verify_password = password("verify"),
     );
-    account::page(state, csrf, current, "Email addresses", body)
+    account::page(state, csrf, current, t!("Email addresses"), body)
 }
 
 /// GET /account/email
@@ -429,7 +447,7 @@ pub(crate) async fn address_submit(
         Back::to(
             &state,
             &Next::Account(AccountPage::Email),
-            "Back to Email addresses",
+            t!("Back to Email addresses"),
         )
     };
     let Ok(form) = Params::parse(&body) else {
@@ -470,7 +488,7 @@ pub(crate) async fn address_submit(
     let Some(address) = form.get("address").and_then(normalize_address) else {
         return refuse(
             &[&address_field],
-            "Enter a valid email address.",
+            t!("Enter a valid email address."),
             StatusCode::BAD_REQUEST,
         )
         .await;
@@ -481,7 +499,7 @@ pub(crate) async fn address_submit(
     {
         return refuse(
             &[&address_field],
-            "This server does not accept that email address.",
+            t!("This server does not accept that email address."),
             StatusCode::BAD_REQUEST,
         )
         .await;
@@ -498,7 +516,7 @@ pub(crate) async fn address_submit(
             if !allow_mail(&state, &peer, &address, MailPurpose::Account) {
                 return refuse(
                     &[],
-                    "Too many codes were requested. Wait a few minutes before requesting another.",
+                    t!("Too many codes were requested. Wait a few minutes before requesting another."),
                     StatusCode::TOO_MANY_REQUESTS,
                 )
                 .await;
@@ -519,7 +537,7 @@ pub(crate) async fn address_submit(
             let Some(digest) = proof_digest(&form) else {
                 return refuse(
                     &["verify-code"],
-                    "The verification code is invalid or has expired.",
+                    t!("The verification code is invalid or has expired."),
                     StatusCode::BAD_REQUEST,
                 )
                 .await;
@@ -532,8 +550,10 @@ pub(crate) async fn address_submit(
                 Ok(false) => {
                     refuse(
                         &["verify-code", "verify-address"],
-                        "The address could not be verified. Check the address and the code, or \
-                         request a new code.",
+                        t!(
+                            "The address could not be verified. Check the address and the code, or \
+                         request a new code."
+                        ),
                         StatusCode::BAD_REQUEST,
                     )
                     .await
@@ -547,9 +567,6 @@ pub(crate) async fn address_submit(
         },
     }
 }
-
-/// The intro of the recovery page.
-const RECOVERY_INTRO: &str = "Enter an email address you verified on your account.";
 
 /// The ID of the message that says where a recovery code may have gone.
 const RECOVER_SENT: &str = "recover-sent";
@@ -566,27 +583,44 @@ fn recovery_page(state: &AppState, headers: &HeaderMap, answer: Option<Answer>) 
     let attrs = |form: &str, id: &str, first: bool| Refused::attrs(refused, form, id, first);
     let message = match requested {
         Some(address) => format!(
-            "<p role=\"status\" id=\"{RECOVER_SENT}\">If <strong>{}</strong> can recover an \
-             account, check its inbox for a recovery code.</p>",
-            esc(address)
+            "<p role=\"status\" id=\"{RECOVER_SENT}\">{}</p>",
+            t!(
+                "If <strong>{address}</strong> can recover an account, check its inbox for a \
+                 recovery code.",
+                address = esc(address)
+            )
         ),
-        None => format!("<p>{RECOVERY_INTRO}</p>"),
+        None => format!(
+            "<p>{}</p>",
+            t!("Enter an email address you verified on your account.")
+        ),
     };
     let body = format!(
         "{message}{request_alert}<form method=\"post\" action=\"{path}\">{token}{request}\n\
-         <label for=\"recover-address\">Verified email address</label>\n\
+         <label for=\"recover-address\">{address_label}</label>\n\
          <input type=\"email\" id=\"recover-address\" name=\"address\"{typed} autocomplete=\"email\" required{address_attrs}>\n\
-         <div class=\"actions\"><button type=\"submit\">Send recovery code</button></div></form>\n\
-         <h2>Use a recovery code</h2>{reset_alert}<form method=\"post\" action=\"{path}\">{token}{reset}\n\
-         <label for=\"recover-code\">Recovery code</label>\n\
+         <div class=\"actions\"><button type=\"submit\">{send}</button></div></form>\n\
+         <h2>{use_code}</h2>{reset_alert}<form method=\"post\" action=\"{path}\">{token}{reset}\n\
+         <label for=\"recover-code\">{code_label}</label>\n\
          <input type=\"text\" id=\"recover-code\" name=\"code\" autocomplete=\"one-time-code\" \
          autocapitalize=\"none\" spellcheck=\"false\" required{code_attrs}>\n\
-         <label for=\"recover-new\">New password</label>\n\
+         <label for=\"recover-new\">{new_label}</label>\n\
          <input type=\"password\" id=\"recover-new\" name=\"new\" autocomplete=\"new-password\" required{new_attrs}>\n\
-         <label for=\"recover-new2\">Repeat new password</label>\n\
+         <label for=\"recover-new2\">{new2_label}</label>\n\
          <input type=\"password\" id=\"recover-new2\" name=\"new2\" autocomplete=\"new-password\" required{new2_attrs}>\n\
-         <p>Resetting your password signs out your browsers and devices. A device without a key backup can lose access to older encrypted messages.</p>\n\
-         <div class=\"actions\"><button type=\"submit\">Reset password and sign out devices</button></div></form>",
+         <p>{consequence}</p>\n\
+         <div class=\"actions\"><button type=\"submit\">{reset_button}</button></div></form>",
+        address_label = t!("Verified email address"),
+        send = t!("Send recovery code"),
+        use_code = t!("Use a recovery code"),
+        code_label = t!("Recovery code"),
+        new_label = t!("New password"),
+        new2_label = t!("New password again"),
+        consequence = t!(
+            "Resetting your password signs out your browsers and devices. A device without a key \
+             backup can lose access to older encrypted messages."
+        ),
+        reset_button = t!("Reset password and sign out devices"),
         request_alert = Refused::alert_for(refused, "request"),
         typed = Answer::value(answer, "request"),
         address_attrs = attrs("request", "recover-address", true),
@@ -602,7 +636,7 @@ fn recovery_page(state: &AppState, headers: &HeaderMap, answer: Option<Answer>) 
         request = hidden("action", "request"),
         reset = hidden("action", "reset"),
     );
-    Page::new("Recover your account", body).cookie(csrf.set)
+    Page::new(t!("Recover your account"), body).cookie(csrf.set)
 }
 
 /// GET /recover. Mail links point here with no secret in the URL.
@@ -623,7 +657,7 @@ pub(crate) async fn recover_submit(
     let Some(mail) = state.host.account_email() else {
         return pages::not_found(&state);
     };
-    let back = || Back::path(&state, "recover", "Back to account recovery");
+    let back = || Back::path(&state, "recover", t!("Back to account recovery"));
     let Ok(form) = Params::parse(&body) else {
         return bad_form_back(&state, back());
     };
@@ -653,7 +687,7 @@ pub(crate) async fn recover_submit(
                 return refuse(
                     "request",
                     &["recover-address"],
-                    "Enter a valid email address.",
+                    t!("Enter a valid email address."),
                     StatusCode::BAD_REQUEST,
                 );
             };
@@ -675,17 +709,17 @@ pub(crate) async fn recover_submit(
             if state.limits.password_address.check(&peer.0).is_err() {
                 return refuse(
                     &[],
-                    "Too many attempts. Wait a minute and try again.",
+                    t!("Too many attempts. Wait a minute and try again."),
                     StatusCode::TOO_MANY_REQUESTS,
                 );
             }
             let Some(new) = form.get("new").filter(|p| !p.is_empty()) else {
-                return refuse(NEW, "Choose a new password.", StatusCode::BAD_REQUEST);
+                return refuse(NEW, t!("Choose a new password."), StatusCode::BAD_REQUEST);
             };
             if Some(new) != form.get("new2") {
                 return refuse(
                     NEW,
-                    "The new passwords are not the same.",
+                    t!("The new passwords are not the same."),
                     StatusCode::BAD_REQUEST,
                 );
             }
@@ -695,7 +729,7 @@ pub(crate) async fn recover_submit(
             let invalid = || {
                 refuse(
                     &["recover-code"],
-                    "The recovery code is invalid or has expired. Request a new code.",
+                    t!("The recovery code is invalid or has expired. Request a new code."),
                     StatusCode::BAD_REQUEST,
                 )
             };
@@ -718,16 +752,20 @@ pub(crate) async fn recover_submit(
             {
                 Ok(true) => {
                     let body = format!(
-                        "<p>Your password has changed. <a href=\"{}\">Sign in</a> using your new password.</p>{}",
-                        esc(&state.path("login")),
+                        "<p>{}</p>{}",
+                        t!(
+                            "Your password has changed. <a href=\"{link}\">Sign in</a> using \
+                             your new password.",
+                            link = esc(&state.path("login"))
+                        ),
                         linked_identities(&state, &user_id).await
                     );
-                    Page::new("Password reset", body).render(&state)
+                    Page::new(t!("Password reset"), body).render(&state)
                 }
                 Ok(false) => invalid(),
                 Err(HostError::Refused(reason)) => refuse(
                     NEW,
-                    &format!("{reason} Request a new code to try again."),
+                    &t!("{reason} Request a new code to try again.", reason = reason),
                     StatusCode::BAD_REQUEST,
                 ),
                 Err(_) => unavailable(&state),
@@ -763,21 +801,28 @@ async fn linked_identities(state: &AppState, user_id: &str) -> String {
         }
     };
     let list = if list.is_empty() {
-        "<p>Check which external accounts can sign in to your account.</p>".to_owned()
+        format!(
+            "<p>{}</p>",
+            t!("Check which external accounts can sign in to your account.")
+        )
     } else {
         format!(
-            "<p>These external accounts can still sign in to your account without the password:</p><ul>{list}</ul>"
+            "<p>{}</p><ul>{list}</ul>",
+            t!("These external accounts can still sign in to your account without the password:")
         )
     };
     let manage = if state.config.account_management {
         format!(
-            "<p>If you do not recognise one, <a href=\"{}\">sign in and disconnect it</a>.</p>",
-            esc(&Next::Account(AccountPage::Identities).login_path(state))
+            "<p>{}</p>",
+            t!(
+                "If you do not recognise one, <a href=\"{link}\">sign in and disconnect it</a>.",
+                link = esc(&Next::Account(AccountPage::Identities).login_path(state))
+            )
         )
     } else {
         String::new()
     };
-    format!("<h2>External sign-in</h2>{list}{manage}")
+    format!("<h2>{}</h2>{list}{manage}", t!("External sign-in"))
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ use crate::{
     form::Params,
     host::HostError,
     http_util::{Csrf, Peer, check_form},
+    lang::t,
     login::{Next, bad_form_back, register_after_code, register_mail_refused, unavailable},
     pages::{self, Back, FormError, esc, field, hidden},
     state::AppState,
@@ -73,24 +74,30 @@ pub(crate) fn fields(
         SendEmail::Sent(address) => (
             Some(address),
             format!(
-                "<p role=\"status\" id=\"{SENT}\">Check the inbox of <strong>{}</strong> for a \
-                 registration code, and enter it below in this browser. If you ask for another \
-                 code, use the most recent one.</p>\n",
-                esc(address)
+                "<p role=\"status\" id=\"{SENT}\">{}</p>\n",
+                t!(
+                    "Check the inbox of <strong>{address}</strong> for a registration code, and \
+                     enter it below in this browser. If you ask for another code, use the most \
+                     recent one.",
+                    address = esc(address)
+                )
             ),
         ),
     };
     format!(
-        "<h2>Verify your email address</h2>\n{sent}\
+        "<h2>{}</h2>\n{sent}\
         <form method=\"post\" action=\"{}\">{}{}\n\
-        <label for=\"send-email\">Email address</label>\n\
+        <label for=\"send-email\">{}</label>\n\
         <input type=\"email\" id=\"send-email\" name=\"email\" value=\"{}\" autocomplete=\"email\" required{}>\n\
-        <div class=\"actions\"><button type=\"submit\">Send registration code</button></div></form>\n",
+        <div class=\"actions\"><button type=\"submit\">{}</button></div></form>\n",
+        t!("Verify your email address"),
         esc(&state.path("register/email")),
         hidden("csrf", &csrf.token(state, "register_email")),
         hidden("next", &next.encode()),
+        t!("Email address"),
         esc(address.unwrap_or("")),
         field(error, "send-email", None, false),
+        t!("Send registration code"),
     )
 }
 
@@ -108,14 +115,16 @@ pub(crate) fn inputs(
         return String::new();
     }
     format!(
-        "<label for=\"email\">Verified email address</label>\n\
+        "<label for=\"email\">{}</label>\n\
          <input type=\"email\" id=\"email\" name=\"email\" value=\"{}\" autocomplete=\"email\" \
          required{}>\n\
-         <label for=\"email-code\">Registration code from email</label>\n\
+         <label for=\"email-code\">{}</label>\n\
          <input type=\"text\" id=\"email-code\" name=\"email_code\" autocomplete=\"one-time-code\" \
          autocapitalize=\"none\" spellcheck=\"false\" required{}>\n",
+        t!("Verified email address"),
         esc(address.unwrap_or("")),
         field(error, "email", None, false),
+        t!("Registration code from email"),
         field(error, "email-code", sent.then_some(SENT), false),
     )
 }
@@ -127,10 +136,10 @@ fn eligible_address(state: &AppState, form: &Params) -> Result<String, HostError
     let address = form
         .get("email")
         .and_then(normalize_address)
-        .ok_or_else(|| HostError::Refused("Enter a valid email address.".into()))?;
+        .ok_or_else(|| HostError::Refused(t!("Enter a valid email address.").into()))?;
     if !state.config.registration_policy.email_allowed(&address) {
         return Err(HostError::Refused(
-            "This server does not accept that email address.".into(),
+            t!("This server does not accept that email address.").into(),
         ));
     }
     Ok(address)
@@ -177,14 +186,14 @@ pub(crate) async fn send(
     let Ok(form) = Params::parse(&body) else {
         return bad_form_back(
             &state,
-            Back::register(&state, &Next::ACCOUNT, "Back to registration"),
+            Back::register(&state, &Next::ACCOUNT, t!("Back to registration")),
         );
     };
     let next = Next::parse(form.get("next"));
     if !check_form(&state, &headers, "register_email", form.get("csrf")) {
         return bad_form_back(
             &state,
-            Back::register(&state, &next, "Back to registration"),
+            Back::register(&state, &next, t!("Back to registration")),
         );
     }
     if let Some(r) = crate::captcha::gate(&state, &headers, &next).await {
@@ -201,8 +210,10 @@ pub(crate) async fn send(
     };
     if !allow_mail(&state, &peer, &address, MailPurpose::Registration) {
         return refuse(
-            "Too many registration codes were requested. Wait a few minutes before requesting \
-             another.",
+            t!(
+                "Too many registration codes were requested. Wait a few minutes before requesting \
+             another."
+            ),
             StatusCode::TOO_MANY_REQUESTS,
         );
     }
@@ -240,7 +251,7 @@ pub(crate) async fn verified(
     let address = eligible_address(state, form)?;
     let invalid = || {
         HostError::Refused(
-            "Enter the latest email code in the browser that requested it, or request a new code."
+            t!("Enter the latest email code in the browser that requested it, or request a new code.")
                 .into(),
         )
     };

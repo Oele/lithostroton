@@ -8,6 +8,7 @@ use crate::{
     CaptchaConfig, ConfigError,
     config::is_loopback,
     email::normalize_address,
+    lang::t,
     pages::{FormError, esc, field, hidden},
 };
 
@@ -97,9 +98,9 @@ impl RegistrationPolicy {
 
     pub(crate) fn password_error(&self, password: &str) -> Option<String> {
         (password.chars().count() < self.minimum_password_length).then(|| {
-            format!(
-                "Choose a password with at least {} characters.",
-                self.minimum_password_length
+            t!(
+                "Choose a password with at least {n} characters.",
+                n = self.minimum_password_length.to_string()
             )
         })
     }
@@ -142,9 +143,10 @@ impl RegistrationPolicy {
         let mut html = String::new();
         if self.require_token {
             html.push_str(&format!(
-                "<label for=\"registration-token\">Invitation code</label>\n\
+                "<label for=\"registration-token\">{}</label>\n\
                 <input type=\"password\" id=\"registration-token\" name=\"registration_token\" \
                 autocomplete=\"off\" required{}>\n",
+                t!("Invitation code"),
                 field(error, "registration-token", None, false)
             ));
         }
@@ -152,12 +154,15 @@ impl RegistrationPolicy {
             html.push_str(&format!(
                 "{}<p class=\"check\"><label><input type=\"checkbox\" id=\"accept-terms\" \
                  name=\"accept_terms\" value=\"yes\" required{}> \
-                 I accept the <a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">server terms of service</a> \
-                 (version {}).</label></p>\n",
+                 {}</label></p>\n",
                 hidden("terms_version", &terms.version),
                 field(error, "accept-terms", None, false),
-                esc(terms.url.as_str()),
-                esc(&terms.version)
+                t!(
+                    "I accept the <a href=\"{url}\" target=\"_blank\" rel=\"noopener \
+                     noreferrer\">server terms of service</a> (version {version}).",
+                    url = esc(terms.url.as_str()),
+                    version = esc(&terms.version)
+                )
             ));
         }
         html
@@ -172,7 +177,7 @@ impl RegistrationPolicy {
         if !self.username_allowed(localpart) {
             return Err((
                 &["username"],
-                "This username cannot be registered here.".into(),
+                t!("This username cannot be registered here.").into(),
             ));
         }
         if let Some(message) = self.password_error(password) {
@@ -184,7 +189,7 @@ impl RegistrationPolicy {
         {
             return Err((
                 &["accept-terms"],
-                "Read and accept the current server terms of service.".into(),
+                t!("Read and accept the current server terms of service.").into(),
             ));
         }
         let token = if self.require_token {
@@ -194,7 +199,7 @@ impl RegistrationPolicy {
                     .ok_or_else(|| -> Refusal {
                         (
                             &["registration-token"],
-                            "Enter a valid invitation code.".into(),
+                            t!("Enter a valid invitation code.").into(),
                         )
                     })?,
             )

@@ -29,6 +29,8 @@ pub struct Wrapped {
     pub change_password_after_check: Mutex<Option<String>>,
     /// Names the host knows as another username.
     pub aliases: Mutex<HashMap<String, String>>,
+    /// The language of the page ([`lithostroton::page_language`]) at each password check.
+    pub languages: Mutex<Vec<&'static str>>,
 }
 
 impl Wrapped {
@@ -39,6 +41,7 @@ impl Wrapped {
             admin_allowed: AtomicBool::new(true),
             change_password_after_check: Mutex::new(None),
             aliases: Mutex::new(HashMap::new()),
+            languages: Mutex::new(Vec::new()),
         }
     }
 
@@ -106,6 +109,10 @@ impl Host for Wrapped {
         username: &str,
         password: &str,
     ) -> Result<Option<User>, HostError> {
+        self.languages
+            .lock()
+            .unwrap()
+            .push(lithostroton::page_language());
         let alias = self.aliases.lock().unwrap().get(username).cloned();
         let user = self
             .inner

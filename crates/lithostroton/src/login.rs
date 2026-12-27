@@ -18,6 +18,7 @@ use crate::{
     form::Params,
     host::{Availability, HostError, NewUser},
     http_util::{Csrf, Peer, check_form, see_other},
+    lang::t,
     pages::{self, Back, FormError, Page, alert, esc, field, form_alert, hidden},
     registration_email::SendEmail,
     session,
@@ -201,19 +202,23 @@ fn login_page(
 ) -> Page {
     let (username_label, recovery) = if state.host.account_email().is_some() {
         (
-            "Username or verified email address",
+            t!("Username or verified email address"),
             format!(
-                "<p><a href=\"{}\">Forgot your password?</a></p>\n",
-                esc(&state.path("recover"))
+                "<p><a href=\"{}\">{}</a></p>\n",
+                esc(&state.path("recover")),
+                t!("Forgot your password?")
             ),
         )
     } else {
-        ("Username", String::new())
+        (t!("Username"), String::new())
     };
     let register = if state.config.registration {
         format!(
-            "<p>No account yet? <a href=\"{}\">Create one</a>.</p>\n",
-            esc(&next.register_path(state))
+            "<p>{}</p>\n",
+            t!(
+                "No account yet? <a href=\"{link}\">Create one</a>.",
+                link = esc(&next.register_path(state))
+            )
         )
     } else {
         String::new()
@@ -223,12 +228,18 @@ fn login_page(
          <label for=\"username\">{username_label}</label>\n\
          <input type=\"text\" id=\"username\" name=\"username\" value=\"{username}\" \
          autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\" required{username_attrs}>\n\
-         <label for=\"password\">Password</label>\n\
+         <label for=\"password\">{password_label}</label>\n\
          <input type=\"password\" id=\"password\" name=\"password\" autocomplete=\"current-password\" \
          required{password_attrs}>\n\
-         <div class=\"actions\"><button type=\"submit\">Sign in</button></div>\n</form>\n\
-         <p class=\"note\">Your username is the part of your Matrix ID between @ and :{server}.</p>\n{recovery}{register}{external}",
+         <div class=\"actions\"><button type=\"submit\">{sign_in}</button></div>\n</form>\n\
+         <p class=\"note\">{username_note}</p>\n{recovery}{register}{external}",
         external = crate::oidc::provider_forms(state, csrf, next, false, None),
+        password_label = t!("Password"),
+        sign_in = t!("Sign in"),
+        username_note = t!(
+            "Your username is the part of your Matrix ID between @ and :{server}.",
+            server = esc(&state.config.server_name)
+        ),
         alert = form_alert(error),
         username_attrs = field(error, "username", None, true),
         password_attrs = field(error, "password", None, false),
@@ -236,10 +247,9 @@ fn login_page(
         csrf = hidden("csrf", &csrf.token(state, "login")),
         next = hidden("next", &next.encode()),
         username = esc(username.unwrap_or("")),
-        server = esc(&state.config.server_name),
     );
-    let mut page = Page::new(format!("Sign in to {}", state.config.server_name), body)
-        .cookie(csrf.set.clone());
+    let title = t!("Sign in to {server}", server = state.config.server_name);
+    let mut page = Page::new(title, body).cookie(csrf.set.clone());
     page.forms_redirect_out = crate::oidc::enabled(state);
     page
 }
@@ -273,7 +283,9 @@ pub(crate) async fn login_submit(
             &csrf,
             &next,
             form.get("username"),
-            Some(FormError::form("The form had expired. Please try again.")),
+            Some(FormError::form(t!(
+                "The form had expired. Please try again."
+            ))),
         )
         .status(StatusCode::BAD_REQUEST)
         .render(&state);
@@ -286,7 +298,7 @@ pub(crate) async fn login_submit(
             form.get("username"),
             Some(FormError::about(
                 CREDENTIALS,
-                "Enter your username and password.",
+                t!("Enter your username and password."),
             )),
         )
         .status(StatusCode::BAD_REQUEST)
@@ -299,9 +311,9 @@ pub(crate) async fn login_submit(
             &csrf,
             &next,
             Some(username),
-            Some(FormError::form(
-                "Too many attempts. Wait a minute and try again.",
-            )),
+            Some(FormError::form(t!(
+                "Too many attempts. Wait a minute and try again."
+            ))),
         )
         .status(StatusCode::TOO_MANY_REQUESTS)
         .render(&state)
@@ -389,9 +401,11 @@ pub(crate) async fn login_submit(
         Ok(_) => {
             tracing::info!("sign-in with a wrong username or password");
             let message = if by_email.is_some() {
-                "Wrong username or password. After several failed attempts, wait a minute before trying again."
+                t!(
+                    "Wrong username or password. After several failed attempts, wait a minute before trying again."
+                )
             } else {
-                "Wrong username or password."
+                t!("Wrong username or password.")
             };
             let error = FormError::about(CREDENTIALS, message);
             return login_page(&state, &csrf, &next, Some(username), Some(error))
@@ -432,7 +446,7 @@ pub(crate) async fn logout(
     if !check_form(&state, &headers, "logout", form.get("csrf")) {
         return bad_form_back(
             &state,
-            Back::to(&state, &next, "Back to the page you were on"),
+            Back::to(&state, &next, t!("Back to the page you were on")),
         );
     }
     match session::end(&state, &headers).await {
@@ -468,8 +482,11 @@ fn register_page(
     let (password_hint, password_help) = if policy.minimum_password_length > 0 {
         (
             format!(
-                "<p class=\"note\" id=\"password-help\">Use at least {} characters.</p>\n",
-                policy.minimum_password_length
+                "<p class=\"note\" id=\"password-help\">{}</p>\n",
+                t!(
+                    "Use at least {n} characters.",
+                    n = policy.minimum_password_length.to_string()
+                )
             ),
             Some("password-help"),
         )
@@ -481,24 +498,36 @@ fn register_page(
     let sent_to = typed.send_email.sent_to();
     // below the form that sends the email code, a heading of its own ends that form's section
     let heading = if mail_form.is_empty() {
-        ""
+        String::new()
     } else {
-        "<h2>Create your account</h2>\n"
+        format!("<h2>{}</h2>\n", t!("Create your account"))
     };
     let body = format!(
         "{alert}{mail_form}{heading}<form method=\"post\" action=\"{action}\">\n{csrf}{next}\
-         <label for=\"username\">Username</label>\n\
+         <label for=\"username\">{username_label}</label>\n\
          <input type=\"text\" id=\"username\" name=\"username\" value=\"{username}\" \
          autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\" required{username_attrs}>\n\
-         <p class=\"note\" id=\"username-help\">Your Matrix ID will be @username:{server}.</p>\n{mail_inputs}\
-         <label for=\"password\">Password</label>\n\
+         <p class=\"note\" id=\"username-help\">{username_help}</p>\n{mail_inputs}\
+         <label for=\"password\">{password_label}</label>\n\
          <input type=\"password\" id=\"password\" name=\"password\" autocomplete=\"new-password\" \
          required{password_attrs}>\n{password_hint}\
-         <label for=\"password2\">Password again</label>\n\
+         <label for=\"password2\">{password2_label}</label>\n\
          <input type=\"password\" id=\"password2\" name=\"password2\" autocomplete=\"new-password\" \
          required{password2_attrs}>\n\
-         {policy_fields}<div class=\"actions\"><button type=\"submit\">Create account</button></div>\n</form>\n\
-         <p>Have an account? <a href=\"{login}\">Sign in</a>.</p>\n",
+         {policy_fields}<div class=\"actions\"><button type=\"submit\">{create}</button></div>\n</form>\n\
+         <p>{have_account}</p>\n",
+        username_label = t!("Username"),
+        username_help = t!(
+            "Your Matrix ID will be @username:{server}. It is the address by which others find you.",
+            server = esc(&state.config.server_name)
+        ),
+        password_label = t!("Password"),
+        password2_label = t!("Password again"),
+        create = t!("Create account"),
+        have_account = t!(
+            "Have an account? <a href=\"{link}\">Sign in</a>.",
+            link = esc(&next.login_path(state))
+        ),
         alert = form_alert(error),
         username_attrs = field(error, "username", Some("username-help"), true),
         password_attrs = field(error, "password", password_help, false),
@@ -514,14 +543,12 @@ fn register_page(
         csrf = hidden("csrf", &csrf.token(state, "register")),
         next = hidden("next", &next.encode()),
         username = esc(typed.username.unwrap_or("")),
-        server = esc(&state.config.server_name),
-        login = esc(&next.login_path(state)),
     );
-    Page::new(
-        format!("Create an account on {}", state.config.server_name),
-        body,
-    )
-    .cookie(csrf.set.clone())
+    let title = t!(
+        "Create an account on {server}",
+        server = state.config.server_name
+    );
+    Page::new(title, body).cookie(csrf.set.clone())
 }
 
 /// `GET /register`
@@ -592,15 +619,15 @@ pub(crate) async fn register_submit(
         return pages::error_back(
             &state,
             StatusCode::FORBIDDEN,
-            "Registration is closed",
-            "This server does not take new accounts here. If you have an account, sign in.",
-            Back::login(&state, &next, "Sign in"),
+            t!("Registration is closed"),
+            t!("This server does not take new accounts here. If you have an account, sign in."),
+            Back::login(&state, &next, t!("Sign in")),
         );
     }
     let Ok(form) = form else {
         return bad_form_back(
             &state,
-            Back::register(&state, &Next::ACCOUNT, "Back to registration"),
+            Back::register(&state, &Next::ACCOUNT, t!("Back to registration")),
         );
     };
     let next = Next::parse(form.get("next"));
@@ -618,7 +645,7 @@ pub(crate) async fn register_submit(
     };
     if !check_form(&state, &headers, "register", form.get("csrf")) {
         return refuse(
-            FormError::form("The form had expired. Please try again."),
+            FormError::form(t!("The form had expired. Please try again.")),
             StatusCode::BAD_REQUEST,
         );
     }
@@ -629,7 +656,7 @@ pub(crate) async fn register_submit(
         return refuse(
             FormError::about(
                 &["username", "password", "password2"],
-                "Choose a username and a password.",
+                t!("Choose a username and a password."),
             ),
             StatusCode::BAD_REQUEST,
         );
@@ -638,14 +665,16 @@ pub(crate) async fn register_submit(
         return refuse(
             FormError::about(
                 &["password", "password2"],
-                "The passwords are not the same.",
+                t!("The passwords are not the same."),
             ),
             StatusCode::BAD_REQUEST,
         );
     }
     if state.limits.account_creation.check(&peer.0).is_err() {
         return refuse(
-            FormError::form("Too many accounts were created from your address. Try again later."),
+            FormError::form(t!(
+                "Too many accounts were created from your address. Try again later."
+            )),
             StatusCode::TOO_MANY_REQUESTS,
         );
     }
@@ -665,7 +694,7 @@ pub(crate) async fn register_submit(
         Ok(Availability::Available) => {}
         Ok(Availability::Taken) => {
             return refuse(
-                FormError::about(&["username"], "That username is taken."),
+                FormError::about(&["username"], t!("That username is taken.")),
                 StatusCode::BAD_REQUEST,
             );
         }
@@ -700,18 +729,24 @@ pub(crate) async fn register_submit(
         }
         let mut instructions = String::new();
         if policy.captcha.is_some() {
-            instructions.push_str("<p>Complete the registration check again.</p>");
+            instructions.push_str(&format!(
+                "<p>{}</p>",
+                t!("Complete the registration check again.")
+            ));
         }
         if policy.requires_email() {
-            instructions
-                .push_str("<p>Request a new email code before submitting the form again.</p>");
+            instructions.push_str(&format!(
+                "<p>{}</p>",
+                t!("Request a new email code before submitting the form again.")
+            ));
         }
         let body = format!(
-            "{}{instructions}<p><a href=\"{}\">Return to registration</a></p>",
+            "{}{instructions}<p><a href=\"{}\">{}</a></p>",
             alert(Some(error.message)),
-            esc(&next.register_path(&state))
+            esc(&next.register_path(&state)),
+            t!("Return to registration")
         );
-        Page::new("Registration could not be completed", body)
+        Page::new(t!("Registration could not be completed"), body)
             .status(status)
             .render(&state)
     };
@@ -729,7 +764,7 @@ pub(crate) async fn register_submit(
         Ok(user) => user,
         Err(HostError::Taken) => {
             return failed(
-                FormError::about(&["username"], "That username is taken."),
+                FormError::about(&["username"], t!("That username is taken.")),
                 StatusCode::BAD_REQUEST,
             );
         }
@@ -739,15 +774,15 @@ pub(crate) async fn register_submit(
         Err(e) => {
             tracing::error!(error = %e, "account creation failed");
             return failed(
-                FormError::form(
-                    "The server could not complete registration. Try again in a moment.",
-                ),
+                FormError::form(t!(
+                    "The server could not complete registration. Try again in a moment."
+                )),
                 StatusCode::SERVICE_UNAVAILABLE,
             );
         }
     };
     tracing::info!(user_id = %user.user_id, "account created");
-    match session::start(&state, &user.user_id, next.authorization_request()).await {
+    match session::start_registered(&state, &user.user_id, next.authorization_request()).await {
         Ok(cookie) => {
             let mut resp = see_other(&next.path(&state));
             resp.headers_mut().append(http::header::SET_COOKIE, cookie);
@@ -763,8 +798,8 @@ pub(crate) fn bad_form(state: &AppState) -> Response {
     pages::error(
         state,
         StatusCode::BAD_REQUEST,
-        "Something went wrong",
-        "The form was not accepted. Go back, reload the page and try again.",
+        t!("Something went wrong"),
+        t!("The form was not accepted. Go back, reload the page and try again."),
     )
 }
 
@@ -773,8 +808,8 @@ pub(crate) fn bad_form_back(state: &AppState, back: Back) -> Response {
     pages::error_back(
         state,
         StatusCode::BAD_REQUEST,
-        "The form was not accepted",
-        "The form may have expired. Open it again and try once more.",
+        t!("The form was not accepted"),
+        t!("The form may have expired. Open it again and try once more."),
         back,
     )
 }
@@ -784,8 +819,8 @@ pub(crate) fn host_failed(state: &AppState, e: HostError) -> Response {
     pages::error(
         state,
         StatusCode::SERVICE_UNAVAILABLE,
-        "Something went wrong",
-        "The server could not complete this. Try again in a moment.",
+        t!("Something went wrong"),
+        t!("The server could not complete this. Try again in a moment."),
     )
 }
 
@@ -793,8 +828,8 @@ pub(crate) fn oauth_failed(state: &AppState, _e: OAuthError) -> Response {
     pages::error(
         state,
         StatusCode::SERVICE_UNAVAILABLE,
-        "Something went wrong",
-        "The server could not complete this. Try again in a moment.",
+        t!("Something went wrong"),
+        t!("The server could not complete this. Try again in a moment."),
     )
 }
 

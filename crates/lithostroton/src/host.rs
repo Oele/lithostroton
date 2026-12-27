@@ -113,7 +113,8 @@ pub enum Availability {
     Available,
     /// Someone has it.
     Taken,
-    /// Not allowed, with a reason to show the user (characters, length, reserved).
+    /// Not allowed, with a reason to show the user (characters, length, reserved), in the
+    /// language of the page ([`crate::page_language`]) if the host has it.
     Invalid(String),
 }
 
@@ -143,7 +144,8 @@ pub enum HostError {
     #[error("the user ID is taken")]
     Taken,
     /// Refused, with a reason that may be shown to the user (a password that is too weak, a
-    /// deactivated account).
+    /// deactivated account), in the language of the page ([`crate::page_language`]) if the host
+    /// has it.
     #[error("refused: {0}")]
     Refused(String),
     /// Anything else (the database is unreachable). Clients get a 5xx and try again later.

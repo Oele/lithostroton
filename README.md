@@ -32,6 +32,10 @@ has been tested with.
   unstable MSC2967 forms.
 - Sign-in, registration and consent pages in plain, accessible HTML without scripts. The
   client's name and website are shown as unverified.
+- Those pages and the account pages in English and Dutch, by the browser's `Accept-Language`.
+  The texts are in the code in English, with a table for each translation
+  (`crates/lithostroton/src/lang/`); a test finds what a table lacks. A host can give its own
+  reasons and mail in the language of the page (`page_language()`).
 - The rendezvous of sign-in with a QR code: MSC4388 (`/_matrix/client/v1/rendezvous` and
   `io.element.msc4388`), and the 2024 revision of MSC4108 that released matrix-rust-sdk
   versions speak (`org.matrix.msc4108`).

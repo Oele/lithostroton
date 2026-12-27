@@ -21,6 +21,7 @@ use crate::{
     form::{Params, is_form},
     host::Tokens,
     http_util::{Csrf, Peer, check_form, see_other},
+    lang::t,
     login::{Next, bad_form_back, host_failed, unavailable},
     pages::{self, Back, FormError, Page, esc, field, form_alert, hidden},
     scope, session,
@@ -342,19 +343,22 @@ pub(crate) struct LinkQuery {
 
 fn code_entry_page(state: &AppState, typed: Option<&str>, error: Option<FormError>) -> Page {
     let body = format!(
-        "<p>Enter the code your other device shows.</p>\n{alert}\
+        "<p>{enter}</p>\n{alert}\
          <form method=\"get\" action=\"{action}\">\n\
-         <label for=\"code\">Code</label>\n\
+         <label for=\"code\">{label}</label>\n\
          <input type=\"text\" id=\"code\" name=\"code\" class=\"code\" value=\"{typed}\" \
          autocomplete=\"one-time-code\" autocapitalize=\"characters\" spellcheck=\"false\" \
          required{code_attrs}>\n\
-         <div class=\"actions\"><button type=\"submit\">Continue</button></div>\n</form>\n",
+         <div class=\"actions\"><button type=\"submit\">{go_on}</button></div>\n</form>\n",
+        enter = t!("Enter the code your other device shows."),
+        label = t!("Code"),
+        go_on = t!("Continue"),
         alert = form_alert(error),
         code_attrs = field(error, "code", None, true),
         action = esc(&state.path("link")),
         typed = esc(typed.unwrap_or("")),
     );
-    Page::new("Sign in a device", body)
+    Page::new(t!("Sign in a device"), body)
 }
 
 /// `GET /link`: the verification URI, with or without the user code.
@@ -376,9 +380,9 @@ pub(crate) async fn link_form(
         return code_entry_page(
             &state,
             Some(&typed),
-            Some(FormError::form(
-                "Too many codes tried. Wait a minute and try again.",
-            )),
+            Some(FormError::form(t!(
+                "Too many codes tried. Wait a minute and try again."
+            ))),
         )
         .status(StatusCode::TOO_MANY_REQUESTS)
         .render(&state);
@@ -389,7 +393,7 @@ pub(crate) async fn link_form(
             Some(&typed),
             Some(FormError::about(
                 &["code"],
-                "This code is not valid, or it has expired. Check the code on your device.",
+                t!("This code is not valid, or it has expired. Check the code on your device."),
             )),
         )
         .status(StatusCode::NOT_FOUND)
@@ -425,22 +429,34 @@ pub(crate) async fn link_form(
     };
     let csrf = Csrf::of(&state, &headers);
     let body = format!(
-        "{whoami}<p>A device asks to sign in to your Matrix account.</p>\n\
-         <div class=\"card\"><p>Check that the device shows this code:</p>\n\
+        "{whoami}<p>{asks}</p>\n<div class=\"card\"><p>{check}</p>\n\
          <p class=\"code\"><strong>{code}</strong></p></div>\n{card}\
-         <h2>If you allow it, the device can</h2>\n\
-         <ul><li>read and send your messages, and everything else your account can do on \
-         {server}, for as long as it stays signed in,</li>\n\
-         <li>as a new session with the device ID <strong class=\"uri\">{device}</strong>.</li></ul>\n\
-         {replace}\
-         <p><strong>Only allow it if the device is in front of you and you started signing it in \
-         yourself.</strong> Nobody else needs this code: if someone sent you this link or the \
-         code, deny.</p>\n\
+         <h2>{if_allowed}</h2>\n<ul><li>{can}</li>\n<li>{listed}</li></ul>\n\
+         {replace}<p>{only}</p>\n\
          <div class=\"actions\">\n\
          <form method=\"post\" action=\"{action}\">{csrf}{codefield}{allow}\
-         <button type=\"submit\">Allow</button></form>\n\
+         <button type=\"submit\">{allow_button}</button></form>\n\
          <form method=\"post\" action=\"{action}\">{csrf}{codefield}{deny}\
-         <button type=\"submit\" class=\"secondary\">Deny</button></form>\n</div>\n",
+         <button type=\"submit\" class=\"secondary\">{deny_button}</button></form>\n</div>\n",
+        asks = t!("A device asks to sign in to your Matrix account."),
+        check = t!("Check that the device shows this code:"),
+        if_allowed = t!("If you allow it, the device can"),
+        can = t!(
+            "read and send your messages, and everything else your account can do on {server}, \
+             for as long as it stays signed in,",
+            server = esc(&state.config.server_name)
+        ),
+        listed = t!(
+            "as a new session with the device ID <strong class=\"uri\">{device}</strong>.",
+            device = esc(&grant.device_id)
+        ),
+        only = t!(
+            "<strong>Only allow it if the device is in front of you and you started signing it \
+             in yourself.</strong> Nobody else needs this code: if someone sent you this link or \
+             the code, deny."
+        ),
+        allow_button = t!("Allow"),
+        deny_button = t!("Deny"),
         whoami = pages::signed_in_as(
             &current.user.user_id,
             &state.path("logout"),
@@ -449,13 +465,16 @@ pub(crate) async fn link_form(
         ),
         code = esc(&display_user_code(&code)),
         card = pages::client_card(&state, &client, None),
-        server = esc(&state.config.server_name),
-        device = esc(&grant.device_id),
         replace = if existing {
-            "<p class=\"alert\">You already have a session with this device ID. Allowing this \
-             signs that session out and gives its device to the new device.</p>\n"
+            format!(
+                "<p class=\"alert\">{}</p>\n",
+                t!(
+                    "You already have a session with this device ID. Allowing this signs that \
+                     session out and gives its device to the new device."
+                )
+            )
         } else {
-            ""
+            String::new()
         },
         action = esc(&state.path("link")),
         csrf = hidden("csrf", &csrf.token(&state, "link")),
@@ -463,7 +482,7 @@ pub(crate) async fn link_form(
         allow = hidden("action", "allow"),
         deny = hidden("action", "deny"),
     );
-    Page::new("Sign in a device?", body)
+    Page::new(t!("Sign in a device?"), body)
         .cookie(csrf.set)
         .render(&state)
 }
@@ -480,7 +499,7 @@ pub(crate) async fn link_submit(
     }
     // back to the page that takes the code: the form's code is not put in a link, as the
     // form may be another site's
-    let entry = || Back::path(&state, "link", "Back to Sign in a device");
+    let entry = || Back::path(&state, "link", t!("Back to Sign in a device"));
     let Ok(form) = Params::parse(&body) else {
         return bad_form_back(&state, entry());
     };
@@ -502,26 +521,27 @@ pub(crate) async fn link_submit(
         return code_entry_page(
             &state,
             Some(&shown),
-            Some(FormError::form(
-                "Too many codes tried. Wait a minute and try again.",
-            )),
+            Some(FormError::form(t!(
+                "Too many codes tried. Wait a minute and try again."
+            ))),
         )
         .status(StatusCode::TOO_MANY_REQUESTS)
         .render(&state);
     }
-    let gone = || {
-        code_entry_page(
+    let gone =
+        || {
+            code_entry_page(
             &state,
             Some(&shown),
             Some(FormError::about(
                 &["code"],
-                "This code has expired, or it was already answered. Start signing in again on \
-                 your device, then enter the new code it shows.",
+                t!("This code has expired, or it was already answered. Start signing in again on \
+                 your device, then enter the new code it shows."),
             )),
         )
         .status(StatusCode::NOT_FOUND)
         .render(&state)
-    };
+        };
     let found = pending_grant(&state, &code).await;
     if !matches!(found, Ok(None)) {
         state.limits.user_code.give_back(&peer.0);
@@ -562,10 +582,14 @@ pub(crate) async fn link_submit(
             "device allowed"
         );
         Page::new(
-            "Your device is being signed in",
-            "<p>Go back to your device: it will finish signing in by itself in a few \
-             seconds. You can close this page.</p>\n"
-                .to_owned(),
+            t!("Your device is being signed in"),
+            format!(
+                "<p>{}</p>\n",
+                t!(
+                    "Go back to your device: it will finish signing in by itself in a few \
+                     seconds. You can close this page."
+                )
+            ),
         )
         .render(&state)
     } else {
@@ -575,8 +599,11 @@ pub(crate) async fn link_submit(
             "device denied"
         );
         Page::new(
-            "The device was not signed in",
-            "<p>Access was denied. The device cannot use your account.</p>\n".to_owned(),
+            t!("The device was not signed in"),
+            format!(
+                "<p>{}</p>\n",
+                t!("Access was denied. The device cannot use your account.")
+            ),
         )
         .render(&state)
     }

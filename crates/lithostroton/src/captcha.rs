@@ -16,6 +16,7 @@ use crate::{
     crypto,
     form::Params,
     http_util::{Csrf, Peer, check_form, see_other},
+    lang::t,
     login::{Next, bad_form, bad_form_back, unavailable},
     pages::{self, Back, Page, alert, esc, hidden},
     state::AppState,
@@ -275,8 +276,8 @@ fn challenge_page(
         "<script async defer src=\"{}\"></script>\n{}\
         <form method=\"post\" action=\"{}\">{}{}\n\
         <div class=\"{}\" data-sitekey=\"{}\"{}></div>\n\
-        <noscript><p>Enable JavaScript to complete this registration check.</p></noscript>\n\
-        <button type=\"submit\">Continue</button></form>",
+        <noscript><p>{}</p></noscript>\n\
+        <button type=\"submit\">{}</button></form>",
         widget.script,
         alert(error),
         esc(&state.path("register/captcha")),
@@ -284,9 +285,11 @@ fn challenge_page(
         hidden("next", &next.encode()),
         widget.class,
         esc(&config.site_key),
-        action
+        action,
+        t!("Enable JavaScript to complete this registration check."),
+        t!("Continue"),
     );
-    let mut res = Page::new("Complete the registration check", body)
+    let mut res = Page::new(t!("Complete the registration check"), body)
         .status(status)
         .cookie(csrf.set)
         .render(state);
@@ -396,7 +399,7 @@ pub(crate) async fn submit(
     if !check_form(&state, &headers, KIND, form.get("csrf")) {
         return bad_form_back(
             &state,
-            Back::register(&state, &next, "Back to registration"),
+            Back::register(&state, &next, t!("Back to registration")),
         );
     }
     // the challenge again, to solve anew: the widget has no field to tie the error to
@@ -406,20 +409,20 @@ pub(crate) async fn submit(
     };
     if state.limits.authorize.check(&peer.0).is_err() {
         return again(
-            "Too many attempts. Wait a minute, then complete the check again.",
+            t!("Too many attempts. Wait a minute, then complete the check again."),
             StatusCode::TOO_MANY_REQUESTS,
         );
     }
-    const UNSOLVED: &str = "The registration check was not completed. Complete it again.";
+    let unsolved = t!("The registration check was not completed. Complete it again.");
     let Some(token) = form
         .get(config.provider.widget().field)
         .filter(|s| s.len() <= 8192)
     else {
-        return again(UNSOLVED, StatusCode::BAD_REQUEST);
+        return again(unsolved, StatusCode::BAD_REQUEST);
     };
     match config.verifier.verify(&config.site_key, token).await {
         Ok(v) if config.accepts(&state, &v) => {}
-        Ok(_) => return again(UNSOLVED, StatusCode::BAD_REQUEST),
+        Ok(_) => return again(unsolved, StatusCode::BAD_REQUEST),
         Err(_) => return unavailable(&state),
     }
     // Some services only converge on single-use after a brief delay. Enforce it in our store too.
@@ -436,7 +439,7 @@ pub(crate) async fn submit(
     {
         Ok(true) => {}
         // a used answer: of a form sent twice, or replayed
-        Ok(false) => return again(UNSOLVED, StatusCode::BAD_REQUEST),
+        Ok(false) => return again(unsolved, StatusCode::BAD_REQUEST),
         Err(_) => return unavailable(&state),
     }
     let csrf = Csrf::of(&state, &headers);

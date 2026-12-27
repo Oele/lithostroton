@@ -264,6 +264,7 @@ impl Lab {
             cookies: HashMap::new(),
             ip: "192.0.2.10".into(),
             referrer_policy: String::new(),
+            languages: String::new(),
         }
     }
 
@@ -407,6 +408,8 @@ pub struct Browser<'a> {
     /// The referrer policy of the last page loaded: its `<meta name="referrer">`, else its
     /// `Referrer-Policy` header; empty for the browsers' default.
     pub referrer_policy: String,
+    /// The `Accept-Language` it sends; empty for none.
+    pub languages: String,
 }
 
 /// The `Origin` of a same-origin form post (Fetch, "append a request `Origin` header"): `null`
@@ -467,6 +470,7 @@ impl Browser<'_> {
             .uri(self.lab.path(p))
             .header(header::COOKIE, self.cookie_header())
             .header("x-test-client-ip", &self.ip)
+            .header(header::ACCEPT_LANGUAGE, &self.languages)
             .body(Body::empty())
             .unwrap();
         let r = self.lab.request(req).await;
@@ -497,7 +501,8 @@ impl Browser<'_> {
             .uri(self.lab.path(p))
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .header(header::COOKIE, self.cookie_header())
-            .header("x-test-client-ip", &self.ip);
+            .header("x-test-client-ip", &self.ip)
+            .header(header::ACCEPT_LANGUAGE, &self.languages);
         for (k, v) in headers {
             req = req.header(*k, *v);
         }

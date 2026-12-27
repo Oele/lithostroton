@@ -28,6 +28,7 @@ use crate::{
     crypto, device, email,
     host::Host,
     http_util::{Peer, cors, security_headers, see_other},
+    lang::language,
     login, metadata, pages,
     rendezvous::{self, Prefix},
     revoke,
@@ -325,6 +326,7 @@ fn routes(state: AppState) -> Router {
         .merge(rendezvous)
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(middleware::from_fn(language))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }

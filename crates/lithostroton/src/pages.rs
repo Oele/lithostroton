@@ -4,7 +4,13 @@
 use axum::response::{IntoResponse, Response};
 use http::{HeaderValue, StatusCode, header};
 
-use crate::{client::Client, http_util::page_csp, login::Next, state::AppState};
+use crate::{
+    client::Client,
+    http_util::page_csp,
+    lang::{Lang, t},
+    login::Next,
+    state::AppState,
+};
 
 /// Escapes text for HTML element content and quoted attribute values.
 pub(crate) fn esc(s: &str) -> String {
@@ -73,14 +79,15 @@ impl Page {
             )
         };
         let html = format!(
-            "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+            "<!doctype html>\n<html lang=\"{lang}\">\n<head>\n<meta charset=\"utf-8\">\n\
              <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
              <meta name=\"referrer\" content=\"{referrer}\">\n\
              <title>{error}{title} · {server}</title>\n\
              {stylesheet}</head>\n<body>\n\
              <header><p class=\"server\">{server}</p></header>\n\
              <main>\n<h1>{title}</h1>\n{body}\n</main>\n</body>\n</html>\n",
-            error = if failed { "Error: " } else { "" },
+            lang = Lang::current().tag(),
+            error = if failed { t!("Error: ") } else { "" },
             title = esc(&self.title),
             server = esc(&state.config.server_name),
             body = self.body,
@@ -191,9 +198,11 @@ pub(crate) fn not_found(state: &AppState) -> Response {
     error(
         state,
         StatusCode::NOT_FOUND,
-        "Not found",
-        "There is nothing at this address. Check the address, or go back to the page or \
-         application you came from.",
+        t!("Not found"),
+        t!(
+            "There is nothing at this address. Check the address, or go back to the page or \
+             application you came from."
+        ),
     )
 }
 
@@ -287,43 +296,51 @@ pub(crate) fn client_card(state: &AppState, client: &Client, redirect_uri: Optio
         .client_name
         .as_deref()
         .filter(|n| !n.trim().is_empty())
-        .unwrap_or("An application without a name");
+        .unwrap_or_else(|| t!("An app without a name"));
     let mut rows = format!(
-        "<dt>Website</dt><dd><span class=\"uri\">{}</span></dd>\n",
+        "<dt>{}</dt><dd><span class=\"uri\">{}</span></dd>\n",
+        t!("Website"),
         esc(&m.client_uri)
     );
     if let Some(uri) = redirect_uri {
         rows.push_str(&format!(
-            "<dt>Returns to</dt><dd><span class=\"uri\">{}</span></dd>\n",
+            "<dt>{}</dt><dd><span class=\"uri\">{}</span></dd>\n",
+            t!("Returns to"),
             esc(&redirect_target(uri))
         ));
     }
     let mut links = Vec::new();
     if let Some(tos) = &m.tos_uri {
         links.push(format!(
-            "<a href=\"{}\" rel=\"noopener noreferrer\" target=\"_blank\">Terms of service</a>",
-            esc(tos)
+            "<a href=\"{}\" rel=\"noopener noreferrer\" target=\"_blank\">{}</a>",
+            esc(tos),
+            t!("Terms of service")
         ));
     }
     if let Some(policy) = &m.policy_uri {
         links.push(format!(
-            "<a href=\"{}\" rel=\"noopener noreferrer\" target=\"_blank\">Privacy policy</a>",
-            esc(policy)
+            "<a href=\"{}\" rel=\"noopener noreferrer\" target=\"_blank\">{}</a>",
+            esc(policy),
+            t!("Privacy policy")
         ));
     }
     if !links.is_empty() {
         rows.push_str(&format!(
-            "<dt>The application's documents</dt><dd>{}</dd>\n",
+            "<dt>{}</dt><dd>{}</dd>\n",
+            t!("The app's documents"),
             links.join(" · ")
         ));
     }
     format!(
         "<section class=\"client\" aria-labelledby=\"client-name\">\n\
          <h2 id=\"client-name\">{name}</h2>\n<dl>\n{rows}</dl>\n\
-         <p class=\"note\">The name and website are what the application says about itself. \
-         {server} has not verified them.</p>\n</section>\n",
+         <p class=\"note\">{note}</p>\n</section>\n",
         name = esc(name),
-        server = esc(&state.config.server_name),
+        note = t!(
+            "The name and website are what the app says about itself. {server} has not \
+             verified them.",
+            server = esc(&state.config.server_name)
+        ),
     )
 }
 
@@ -333,12 +350,12 @@ fn redirect_target(uri: &str) -> String {
         Ok(u) if u.scheme() == "https" || u.scheme() == "http" => {
             let host = u.host_str().unwrap_or_default();
             if matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
-                "an application on this device".to_owned()
+                t!("an app on this device").to_owned()
             } else {
                 host.to_owned()
             }
         }
-        Ok(u) => format!("the app {}:", u.scheme()),
+        Ok(u) => t!("the app {scheme}:", scheme = u.scheme()),
         Err(_) => uri.to_owned(),
     }
 }
@@ -347,10 +364,14 @@ fn redirect_target(uri: &str) -> String {
 pub(crate) fn signed_in_as(user_id: &str, logout_action: &str, csrf: &str, next: &str) -> String {
     format!(
         "<form class=\"whoami\" method=\"post\" action=\"{action}\">\n\
-         <p>Signed in as <strong class=\"uri\">{user}</strong>. \
-         {csrf}{next}<button type=\"submit\" class=\"link\">Not you? Sign out</button></p>\n</form>\n",
+         <p>{who} {csrf}{next}<button type=\"submit\" class=\"link\">{sign_out}</button></p>\n\
+         </form>\n",
         action = esc(logout_action),
-        user = esc(user_id),
+        who = t!(
+            "Signed in as <strong class=\"uri\">{user}</strong>.",
+            user = esc(user_id)
+        ),
+        sign_out = t!("Not you? Sign out"),
         csrf = hidden("csrf", csrf),
         next = hidden("next", next),
     )
@@ -381,7 +402,7 @@ h1 { font-size: 1.6rem; line-height: 1.25; margin: 0.5rem 0 1rem; }
 h2 { font-size: 1.2rem; margin: 0 0 0.5rem; }
 form + h2 { margin-top: 2rem; }
 a { color: var(--accent); }
-.uri { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; word-break: break-all; }
+.uri { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .client, .card {
   background: var(--card); border: 1px solid var(--line); border-radius: 0.5rem;
   padding: 1rem; margin: 0 0 1.25rem;
@@ -443,7 +464,7 @@ mod tests {
         );
         assert_eq!(
             redirect_target("http://127.0.0.1:5000/cb"),
-            "an application on this device"
+            "an app on this device"
         );
         assert_eq!(
             redirect_target("com.example.app:/cb"),

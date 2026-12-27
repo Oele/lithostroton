@@ -21,6 +21,7 @@ use crate::{
     form::Params,
     host::{AccountDeactivation, Device, HostError},
     http_util::{Csrf, MONTHS, Peer, SESSION_COOKIE, check_form, civil, see_other, set_cookie},
+    lang::{Lang, t},
     login::{
         AccountPage, Next, bad_form_back, host_failed, is_device_ref, unavailable, username_key,
     },
@@ -47,8 +48,15 @@ const MAX_DISPLAY_NAME: usize = 256;
 
 /// A date for people, in UTC: `19 Nov 2026, 10:31 UTC`.
 fn date(t: std::time::SystemTime) -> String {
+    const MAANDEN: [&str; 12] = [
+        "jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec",
+    ];
+    let months = match Lang::current() {
+        Lang::En => MONTHS,
+        Lang::Nl => MAANDEN,
+    };
     let (y, mo, d, h, mi, _, _) = civil(t);
-    format!("{d} {} {y}, {h:02}:{mi:02} UTC", MONTHS[mo - 1])
+    format!("{d} {} {y}, {h:02}:{mi:02} UTC", months[mo - 1])
 }
 
 /// The signed-in browser, or the redirect to the sign-in page that comes back to `page`.
@@ -87,19 +95,20 @@ fn nav(state: &AppState, csrf: &Csrf, current: &Current) -> String {
         )
     };
     format!(
-        "{whoami}<nav aria-label=\"Account\"><ul>{}{}{}{}{}{email}{identities}</ul></nav>\n",
-        link(AccountPage::Overview, "Overview"),
-        link(AccountPage::Profile, "Profile"),
-        link(AccountPage::Sessions, "Sessions"),
-        link(AccountPage::Password, "Password"),
-        link(AccountPage::CrossSigning, "Reset cross-signing"),
+        "{whoami}<nav aria-label=\"{account}\"><ul>{}{}{}{}{}{email}{identities}</ul></nav>\n",
+        link(AccountPage::Overview, t!("Overview")),
+        link(AccountPage::Profile, t!("Profile")),
+        link(AccountPage::Sessions, t!("Sessions")),
+        link(AccountPage::Password, t!("Password")),
+        link(AccountPage::CrossSigning, t!("Reset cross-signing")),
+        account = t!("Account"),
         identities = if state.host.external_identities().is_some() {
-            link(AccountPage::Identities, "External sign-in")
+            link(AccountPage::Identities, t!("External sign-in"))
         } else {
             String::new()
         },
         email = if state.host.account_email().is_some() {
-            link(AccountPage::Email, "Email addresses")
+            link(AccountPage::Email, t!("Email addresses"))
         } else {
             String::new()
         },
@@ -169,21 +178,30 @@ pub(crate) async fn overview(
     let signed_in_at =
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(current.session.authenticated_at);
     let mut body = format!(
-        "<div class=\"card\"><p>Your Matrix ID is <strong class=\"uri\">{user}</strong>{name}.</p>\n\
-         <p class=\"note\">You signed in to these pages on {at}.</p></div>\n\
-         <p>Here you can change your display name, see the sessions signed in to your account \
-         and sign them out, change your password, and allow a reset of your cross-signing \
-         keys.</p>\n",
-        user = esc(&current.user.user_id),
-        at = esc(&date(signed_in_at)),
+        "<div class=\"card\"><p>{who}</p>\n<p class=\"note\">{since}</p></div>\n<p>{here}</p>\n",
+        who = t!(
+            "Your Matrix ID is <strong class=\"uri\">{user}</strong>{name}.",
+            user = esc(&current.user.user_id),
+            name = name
+        ),
+        since = t!(
+            "You signed in to these pages on {at}.",
+            at = esc(&date(signed_in_at))
+        ),
+        here = t!(
+            "Here you can change your display name, see the sessions signed in to your account \
+             and sign them out, change your password, and allow a reset of your cross-signing \
+             keys."
+        ),
     );
     if state.host.account_deactivation().is_some() {
         body.push_str(&format!(
-            "<p><a href=\"{}\">Deactivate your account</a></p>\n",
-            esc(&account_path(&state, AccountPage::Deactivate))
+            "<p><a href=\"{}\">{}</a></p>\n",
+            esc(&account_path(&state, AccountPage::Deactivate)),
+            t!("Deactivate your account")
         ));
     }
-    page(&state, &csrf, &current, "Your account", body).render(&state)
+    page(&state, &csrf, &current, t!("Your account"), body).render(&state)
 }
 
 // ---- profile ----
@@ -198,23 +216,28 @@ fn profile_page(
     let action = esc(&account_path(state, AccountPage::Profile));
     let body = format!(
         "{alert}{saved}<form method=\"post\" action=\"{action}\">{csrf}\
-         <label for=\"displayname\">Display name</label>\n\
+         <label for=\"displayname\">{label}</label>\n\
          <input type=\"text\" id=\"displayname\" name=\"displayname\" value=\"{name}\" \
          maxlength=\"{MAX_DISPLAY_NAME}\" autocomplete=\"nickname\"{name_attrs}>\n\
-         <p class=\"note\" id=\"displayname-help\">Others see this name beside your messages. \
-         Leave it empty to show your Matrix ID instead.</p>\n\
-         <div class=\"actions\"><button type=\"submit\">Save</button></div></form>\n",
+         <p class=\"note\" id=\"displayname-help\">{help}</p>\n\
+         <div class=\"actions\"><button type=\"submit\">{save}</button></div></form>\n",
+        label = t!("Display name"),
+        help = t!(
+            "Others see this name beside your messages. Leave it empty to show your Matrix ID \
+             instead."
+        ),
+        save = t!("Save"),
         alert = form_alert(error),
         name_attrs = field(error, "displayname", Some("displayname-help"), false),
         saved = if saved {
-            "<p role=\"status\">Saved.</p>\n"
+            format!("<p role=\"status\">{}</p>\n", t!("Saved."))
         } else {
-            ""
+            String::new()
         },
         csrf = hidden("csrf", &csrf.token(state, "profile")),
         name = esc(current.user.display_name.as_deref().unwrap_or("")),
     );
-    page(state, csrf, current, "Profile", body)
+    page(state, csrf, current, t!("Profile"), body)
 }
 
 /// `GET /account/profile`
@@ -237,7 +260,7 @@ pub(crate) async fn profile_submit(
         Ok(c) => c,
         Err(r) => return r,
     };
-    let back = || not_accepted(&state, AccountPage::Profile, "Back to your profile");
+    let back = || not_accepted(&state, AccountPage::Profile, t!("Back to your profile"));
     let Ok(form) = Params::parse(&body) else {
         return back();
     };
@@ -258,7 +281,7 @@ pub(crate) async fn profile_submit(
             &current,
             Some(FormError::about(
                 DISPLAY_NAME,
-                "That display name cannot be used.",
+                t!("That display name cannot be used."),
             )),
             false,
         )
@@ -299,27 +322,34 @@ fn session_name(d: &Device) -> String {
     d.display_name
         .clone()
         .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| "A session without a name".to_owned())
+        .unwrap_or_else(|| t!("A session without a name").to_owned())
 }
 
 async fn session_details(state: &AppState, d: &Device) -> String {
     let mut rows = format!(
-        "<dt>Device ID</dt><dd class=\"uri\">{}</dd>\n",
+        "<dt>{}</dt><dd class=\"uri\">{}</dd>\n",
+        t!("Device ID"),
         esc(&d.device_id)
     );
     if let Some(name) = client_name(state, d.client_id.as_deref()).await {
         rows.push_str(&format!(
-            "<dt>Signed in through</dt><dd>{} <span class=\"note\">(the name the application \
-             gave itself)</span></dd>\n",
-            esc(&name)
+            "<dt>{}</dt><dd>{} <span class=\"note\">{}</span></dd>\n",
+            t!("Signed in through"),
+            esc(&name),
+            t!("(the name the app gave itself)")
         ));
     }
     if let Some(t) = d.last_seen {
-        rows.push_str(&format!("<dt>Last active</dt><dd>{}</dd>\n", esc(&date(t))));
+        rows.push_str(&format!(
+            "<dt>{}</dt><dd>{}</dd>\n",
+            t!("Last active"),
+            esc(&date(t))
+        ));
     }
     if let Some(ip) = &d.last_seen_ip {
         rows.push_str(&format!(
-            "<dt>Last address</dt><dd class=\"uri\">{}</dd>\n",
+            "<dt>{}</dt><dd class=\"uri\">{}</dd>\n",
+            t!("Last address"),
             esc(ip)
         ));
     }
@@ -341,7 +371,8 @@ pub(crate) async fn sessions(State(state): State<AppState>, headers: HeaderMap) 
     for d in &devices {
         list.push_str(&format!(
             "<li class=\"card\"><h2>{name}</h2>\n{details}\
-             <p><a href=\"{signout}\">Sign out this session</a></p></li>\n",
+             <p><a href=\"{signout}\">{sign_out}</a></p></li>\n",
+            sign_out = t!("Sign out this session"),
             name = esc(&session_name(d)),
             details = session_details(&state, d).await,
             signout = esc(&account_path(
@@ -351,14 +382,20 @@ pub(crate) async fn sessions(State(state): State<AppState>, headers: HeaderMap) 
         ));
     }
     let body = if devices.is_empty() {
-        "<p>No sessions are signed in to your account.</p>\n".to_owned()
+        format!(
+            "<p>{}</p>\n",
+            t!("No sessions are signed in to your account.")
+        )
     } else {
         format!(
-            "<p>These sessions are signed in to your account. Sign out any you do not \
-             recognise.</p>\n<ul class=\"plain\">\n{list}</ul>\n"
+            "<p>{}</p>\n<ul class=\"plain\">\n{list}</ul>\n",
+            t!(
+                "These sessions are signed in to your account. Sign out any you do not \
+                 recognise."
+            )
         )
     };
-    page(&state, &csrf, &current, "Sessions", body).render(&state)
+    page(&state, &csrf, &current, t!("Sessions"), body).render(&state)
 }
 
 #[derive(Deserialize)]
@@ -384,8 +421,11 @@ fn no_such_session(state: &AppState, csrf: &Csrf, current: &Current) -> Response
         state,
         csrf,
         current,
-        "No such session",
-        "<p>That session is not signed in to your account (any more).</p>\n".to_owned(),
+        t!("No such session"),
+        format!(
+            "<p>{}</p>\n",
+            t!("That session is not signed in to your account (any more).")
+        ),
     )
     .status(StatusCode::NOT_FOUND)
     .render(state)
@@ -412,7 +452,8 @@ pub(crate) async fn session_view(
     };
     let body = format!(
         "<div class=\"card\"><h2>{name}</h2>\n{details}</div>\n\
-         <p><a href=\"{signout}\">Sign out this session</a></p>\n",
+         <p><a href=\"{signout}\">{sign_out}</a></p>\n",
+        sign_out = t!("Sign out this session"),
         name = esc(&session_name(&device)),
         details = session_details(&state, &device).await,
         signout = esc(&account_path(
@@ -420,7 +461,7 @@ pub(crate) async fn session_view(
             AccountPage::SignOut(device.device_id.clone())
         )),
     );
-    page(&state, &csrf, &current, "Session", body).render(&state)
+    page(&state, &csrf, &current, t!("Session"), body).render(&state)
 }
 
 /// `GET /account/sign-out?device_id=`: the confirmation.
@@ -444,11 +485,16 @@ pub(crate) async fn sign_out_form(
     };
     let body = format!(
         "<div class=\"card\"><h2>{name}</h2>\n{details}</div>\n\
-         <p>Signing out ends this session: the device will need to sign in again, and it can \
-         no longer read new encrypted messages until it does.</p>\n\
+         <p>{consequence}</p>\n\
          <div class=\"actions\"><form method=\"post\" action=\"{action}\">{csrf}{device}\
-         <button type=\"submit\" class=\"danger\">Sign out this session</button></form>\n\
-         <a href=\"{back}\">Keep it</a></div>\n",
+         <button type=\"submit\" class=\"danger\">{sign_out}</button></form>\n\
+         <a href=\"{back}\">{keep}</a></div>\n",
+        consequence = t!(
+            "Signing out ends this session: the device will need to sign in again, and it can \
+             no longer read new encrypted messages until it does."
+        ),
+        sign_out = t!("Sign out this session"),
+        keep = t!("Keep it"),
         name = esc(&session_name(&device)),
         details = session_details(&state, &device).await,
         action = esc(&state.path("account/sign-out")),
@@ -456,7 +502,7 @@ pub(crate) async fn sign_out_form(
         device = hidden("device_id", &device.device_id),
         back = esc(&account_path(&state, AccountPage::Sessions)),
     );
-    page(&state, &csrf, &current, "Sign out a session?", body).render(&state)
+    page(&state, &csrf, &current, t!("Sign out a session?"), body).render(&state)
 }
 
 /// `POST /account/sign-out`
@@ -469,7 +515,7 @@ pub(crate) async fn sign_out_submit(
         Ok(c) => c,
         Err(r) => return r,
     };
-    let back = || not_accepted(&state, AccountPage::Sessions, "Back to your sessions");
+    let back = || not_accepted(&state, AccountPage::Sessions, t!("Back to your sessions"));
     let Ok(form) = Params::parse(&body) else {
         return back();
     };
@@ -508,22 +554,28 @@ fn password_page(
     let body = format!(
         "{alert}<form method=\"post\" action=\"{action}\">{csrf}\
          <input type=\"text\" name=\"username\" value=\"{user}\" autocomplete=\"username\" hidden>\n\
-         <label for=\"current\">Current password</label>\n\
+         <label for=\"current\">{current_label}</label>\n\
          <input type=\"password\" id=\"current\" name=\"current\" autocomplete=\"current-password\" \
          required{current_attrs}>\n\
-         <label for=\"new\">New password</label>\n\
+         <label for=\"new\">{new_label}</label>\n\
          <input type=\"password\" id=\"new\" name=\"new\" autocomplete=\"new-password\" required{new_attrs}>\n\
-         <label for=\"new2\">New password again</label>\n\
+         <label for=\"new2\">{new2_label}</label>\n\
          <input type=\"password\" id=\"new2\" name=\"new2\" autocomplete=\"new-password\" \
          required{new2_attrs}>\n\
          <p class=\"check\"><input type=\"checkbox\" id=\"sign_out\" name=\"sign_out\" value=\"1\"{checked} \
-         aria-describedby=\"sign_out-help\"> <label for=\"sign_out\">Also sign out all your \
-         sessions</label></p>\n\
-         <p class=\"note\" id=\"sign_out-help\">Every app and device signed in to your account \
-         will have to sign in again, with the new password. Do this if someone else may know \
-         your password. A device whose keys are not backed up can lose access to older \
-         encrypted messages.</p>\n\
-         <div class=\"actions\"><button type=\"submit\">Change password</button></div></form>\n",
+         aria-describedby=\"sign_out-help\"> <label for=\"sign_out\">{sign_out_label}</label></p>\n\
+         <p class=\"note\" id=\"sign_out-help\">{sign_out_help}</p>\n\
+         <div class=\"actions\"><button type=\"submit\">{change}</button></div></form>\n",
+        current_label = t!("Current password"),
+        new_label = t!("New password"),
+        new2_label = t!("New password again"),
+        sign_out_label = t!("Also sign out all your sessions"),
+        sign_out_help = t!(
+            "Every app and device signed in to your account will have to sign in again, with \
+             the new password. Do this if someone else may know your password. A device whose \
+             keys are not backed up can lose access to older encrypted messages."
+        ),
+        change = t!("Change password"),
         alert = form_alert(error),
         current_attrs = field(error, "current", None, false),
         new_attrs = field(error, "new", None, false),
@@ -533,7 +585,7 @@ fn password_page(
         user = esc(&current.user.user_id),
         checked = if sign_out { " checked" } else { "" },
     );
-    page(state, csrf, current, "Change your password", body)
+    page(state, csrf, current, t!("Change your password"), body)
 }
 
 /// `GET /account/password`
@@ -559,7 +611,7 @@ pub(crate) async fn confirm_password(
     password: Option<&str>,
 ) -> Result<(), Result<&'static str, HostError>> {
     let Some(password) = password else {
-        return Err(Ok("Enter your password."));
+        return Err(Ok(t!("Enter your password.")));
     };
     if state.limits.password_address.check(&peer.0).is_err()
         || state
@@ -568,11 +620,11 @@ pub(crate) async fn confirm_password(
             .check(&username_key(user_id))
             .is_err()
     {
-        return Err(Ok("Too many attempts. Wait a minute and try again."));
+        return Err(Ok(t!("Too many attempts. Wait a minute and try again.")));
     }
     match state.host.check_password(user_id, password).await {
         Ok(Some(u)) if u.user_id == user_id => Ok(()),
-        Ok(_) => Err(Ok("That password is not right.")),
+        Ok(_) => Err(Ok(t!("That password is not right."))),
         Err(e) => Err(Err(e)),
     }
 }
@@ -588,7 +640,13 @@ pub(crate) async fn password_submit(
         Ok(c) => c,
         Err(r) => return r,
     };
-    let back = || not_accepted(&state, AccountPage::Password, "Back to the password form");
+    let back = || {
+        not_accepted(
+            &state,
+            AccountPage::Password,
+            t!("Back to the password form"),
+        )
+    };
     let Ok(form) = Params::parse(&body) else {
         return back();
     };
@@ -604,10 +662,13 @@ pub(crate) async fn password_submit(
     };
     const NEW: &[&str] = &["new", "new2"];
     let Some(new) = form.get("new") else {
-        return refuse(FormError::about(NEW, "Choose a new password."));
+        return refuse(FormError::about(NEW, t!("Choose a new password.")));
     };
     if form.get("new2") != Some(new) {
-        return refuse(FormError::about(NEW, "The new passwords are not the same."));
+        return refuse(FormError::about(
+            NEW,
+            t!("The new passwords are not the same."),
+        ));
     }
     if let Some(message) = state.config.registration_policy.password_error(new) {
         return refuse(FormError::about(NEW, &message));
@@ -621,9 +682,9 @@ pub(crate) async fn password_submit(
         Ok(()) => {}
         Err(HostError::Refused(reason)) => return refuse(FormError::about(NEW, &reason)),
         Err(HostError::Unsupported) => {
-            return refuse(FormError::form(
-                "This server does not let you change your password here.",
-            ));
+            return refuse(FormError::form(t!(
+                "This server does not let you change your password here."
+            )));
         }
         Err(e) => return host_failed(&state, e),
     }
@@ -633,13 +694,17 @@ pub(crate) async fn password_submit(
         Ok(c) => c,
         Err(_) => return unavailable(&state),
     };
-    let mut message = "<p>Your password is changed. Use the new one from now on. Other \
-                       browsers signed in to these pages are signed out.</p>\n"
-        .to_owned();
+    let mut message = format!(
+        "<p>{}</p>\n",
+        t!(
+            "Your password is changed. Use the new one from now on. Other browsers signed in to \
+             these pages are signed out."
+        )
+    );
     if sign_out {
         message.push_str(&sign_out_everything(&state, &current.user.user_id).await);
     }
-    page(&state, &csrf, &current, "Password changed", message)
+    page(&state, &csrf, &current, t!("Password changed"), message)
         .cookie(Some(cookie))
         .render(&state)
 }
@@ -647,16 +712,20 @@ pub(crate) async fn password_submit(
 /// Ends every session of the user (after a password change, if asked); says how it went.
 async fn sign_out_everything(state: &AppState, user_id: &str) -> String {
     let sessions_link = format!(
-        "<a href=\"{}\">Sessions</a>",
-        esc(&account_path(state, AccountPage::Sessions))
+        "<a href=\"{}\">{}</a>",
+        esc(&account_path(state, AccountPage::Sessions)),
+        t!("Sessions")
     );
     let devices = match state.host.devices(user_id).await {
         Ok(d) => d,
         Err(e) => {
             tracing::error!(error = %e, "listing devices after a password change failed");
             return format!(
-                "<p class=\"alert\" role=\"alert\">Your sessions could not be signed out. Sign \
-                 them out on the {sessions_link} page.</p>\n"
+                "<p class=\"alert\" role=\"alert\">{}</p>\n",
+                t!(
+                    "Your sessions could not be signed out. Sign them out on the {link} page.",
+                    link = sessions_link
+                )
             );
         }
     };
@@ -674,12 +743,19 @@ async fn sign_out_everything(state: &AppState, user_id: &str) -> String {
         "sessions signed out after a password change"
     );
     match (devices.len() - failed, failed) {
-        (_, 0) if devices.is_empty() => "<p>No sessions were signed in.</p>\n".to_owned(),
-        (1, 0) => "<p>Your one session is signed out.</p>\n".to_owned(),
-        (n, 0) => format!("<p>All your {n} sessions are signed out.</p>\n"),
+        (_, 0) if devices.is_empty() => format!("<p>{}</p>\n", t!("No sessions were signed in.")),
+        (1, 0) => format!("<p>{}</p>\n", t!("Your one session is signed out.")),
+        (n, 0) => format!(
+            "<p>{}</p>\n",
+            t!("All your {n} sessions are signed out.", n = n.to_string())
+        ),
         (_, f) => format!(
-            "<p class=\"alert\" role=\"alert\">{f} of your sessions could not be signed out. \
-             Sign them out on the {sessions_link} page.</p>\n"
+            "<p class=\"alert\" role=\"alert\">{}</p>\n",
+            t!(
+                "{n} of your sessions could not be signed out. Sign them out on the {link} page.",
+                n = f.to_string(),
+                link = sessions_link
+            )
         ),
     }
 }
@@ -707,19 +783,30 @@ fn deactivation_page(
     erase: bool,
 ) -> Page {
     let body = format!(
-        "{alert}<p>Deactivating <strong>{user}</strong> ends all its sessions. You will no \
-         longer be able to sign in or register this Matrix ID again.</p>\n\
+        "{alert}<p>{consequence}</p>\n\
          <form method=\"post\" action=\"{action}\">{csrf}\
          <input type=\"text\" name=\"username\" value=\"{user}\" autocomplete=\"username\" hidden>\n\
-         <label for=\"password\">Your password, to confirm</label>\n\
+         <label for=\"password\">{password_label}</label>\n\
          <input type=\"password\" id=\"password\" name=\"password\" autocomplete=\"current-password\" \
          required{password_attrs}>\n\
          <p class=\"check\"><input type=\"checkbox\" id=\"erase\" name=\"erase\" value=\"1\"{checked} \
-         aria-describedby=\"erase-help\"> <label for=\"erase\">Also request erasure of my content</label></p>\n\
-         <p class=\"note\" id=\"erase-help\">This server will hide your message content from people who \
-         join your rooms later. Existing members and other servers may keep copies.</p>\n\
-         <div class=\"actions\"><button type=\"submit\" class=\"danger\">Deactivate my account</button>\n\
-         <a href=\"{back}\">Keep my account</a></div></form>\n",
+         aria-describedby=\"erase-help\"> <label for=\"erase\">{erase_label}</label></p>\n\
+         <p class=\"note\" id=\"erase-help\">{erase_help}</p>\n\
+         <div class=\"actions\"><button type=\"submit\" class=\"danger\">{deactivate}</button>\n\
+         <a href=\"{back}\">{keep}</a></div></form>\n",
+        consequence = t!(
+            "Deactivating <strong>{user}</strong> ends all its sessions. You will no longer be \
+             able to sign in or register this Matrix ID again.",
+            user = esc(&current.user.user_id)
+        ),
+        password_label = t!("Your password, to confirm"),
+        erase_label = t!("Also request erasure of my content"),
+        erase_help = t!(
+            "This server will hide your message content from people who join your rooms later. \
+             Existing members and other servers may keep copies."
+        ),
+        deactivate = t!("Deactivate my account"),
+        keep = t!("Keep my account"),
         alert = form_alert(error),
         password_attrs = field(error, "password", None, false),
         user = esc(&current.user.user_id),
@@ -731,7 +818,7 @@ fn deactivation_page(
         action = esc(&account_path(state, AccountPage::Deactivate)),
         back = esc(&account_path(state, AccountPage::Overview)),
     );
-    page(state, csrf, current, "Deactivate your account?", body)
+    page(state, csrf, current, t!("Deactivate your account?"), body)
 }
 
 pub(crate) async fn deactivate_form(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -756,7 +843,7 @@ pub(crate) async fn deactivate_submit(
         not_accepted(
             &state,
             AccountPage::Deactivate,
-            "Back to the deactivation form",
+            t!("Back to the deactivation form"),
         )
     };
     let Ok(form) = Params::parse(&body) else {
@@ -801,8 +888,11 @@ pub(crate) async fn deactivate_submit(
     }
     tracing::info!(user_id, "account deactivated");
     Page::new(
-        "Account deactivated",
-        "<p>Your account has been deactivated and all its sessions have ended.</p>\n".to_owned(),
+        t!("Account deactivated"),
+        format!(
+            "<p>{}</p>\n",
+            t!("Your account has been deactivated and all its sessions have ended.")
+        ),
     )
     .cookie(Some(set_cookie(&state, SESSION_COOKIE, "", Some(0))))
     .render(&state)
@@ -817,28 +907,44 @@ fn cross_signing_page(
     error: Option<FormError>,
 ) -> Page {
     let body = format!(
-        "{alert}<p>Your cross-signing keys are your identity for encrypted messages: other \
-         people and your own devices trust you through them. Reset them only if you lost them, \
-         for instance because you no longer have any signed-in device or your recovery key.</p>\n\
-         <ul><li>People you talk to will see that your identity changed, and may have to \
-         verify you again.</li>\n\
-         <li>Your other sessions will have to be verified again.</li>\n\
-         <li>Messages you cannot read now stay unreadable.</li></ul>\n\
-         <p>If an application sent you here and you did not just ask to reset your identity, \
-         stop here.</p>\n\
+        "{alert}<p>{what}</p>\n\
+         <ul><li>{people}</li>\n<li>{sessions}</li>\n<li>{messages}</li></ul>\n\
+         <p>{stop}</p>\n\
          <form method=\"post\" action=\"{action}\">{csrf}\
          <input type=\"text\" name=\"username\" value=\"{user}\" autocomplete=\"username\" hidden>\n\
-         <label for=\"password\">Your password, to confirm</label>\n\
+         <label for=\"password\">{password_label}</label>\n\
          <input type=\"password\" id=\"password\" name=\"password\" autocomplete=\"current-password\" \
          required{password_attrs}>\n\
-         <div class=\"actions\"><button type=\"submit\" class=\"danger\">Allow the reset</button></div></form>\n",
+         <div class=\"actions\"><button type=\"submit\" class=\"danger\">{allow}</button></div></form>\n",
+        what = t!(
+            "Your cross-signing keys are your identity for encrypted messages: other people and \
+             your own devices trust you through them. Reset them only if you lost them, for \
+             instance because you no longer have any signed-in device or your recovery key."
+        ),
+        people = t!(
+            "People you talk to will see that your identity changed, and may have to verify you \
+             again."
+        ),
+        sessions = t!("Your other sessions will have to be verified again."),
+        messages = t!("Messages you cannot read now stay unreadable."),
+        stop = t!(
+            "If an app sent you here and you did not just ask to reset your identity, stop here."
+        ),
+        password_label = t!("Your password, to confirm"),
+        allow = t!("Allow the reset"),
         alert = form_alert(error),
         password_attrs = field(error, "password", None, false),
         action = esc(&account_path(state, AccountPage::CrossSigning)),
         csrf = hidden("csrf", &csrf.token(state, "cross-signing")),
         user = esc(&current.user.user_id),
     );
-    page(state, csrf, current, "Reset your cross-signing keys?", body)
+    page(
+        state,
+        csrf,
+        current,
+        t!("Reset your cross-signing keys?"),
+        body,
+    )
 }
 
 /// `GET /account/cross-signing`
@@ -870,7 +976,7 @@ pub(crate) async fn cross_signing_submit(
         not_accepted(
             &state,
             AccountPage::CrossSigning,
-            "Back to the cross-signing reset",
+            t!("Back to the cross-signing reset"),
         )
     };
     let Ok(form) = Params::parse(&body) else {
@@ -906,10 +1012,11 @@ pub(crate) async fn cross_signing_submit(
         &state,
         &csrf,
         &current,
-        "Reset allowed",
-        "<p>Go back to your application and finish the reset there. It is allowed for a few \
-         minutes.</p>\n"
-            .to_owned(),
+        t!("Reset allowed"),
+        format!(
+            "<p>{}</p>\n",
+            t!("Go back to your app and finish the reset there. It is allowed for a few minutes.")
+        ),
     )
     .render(&state)
 }

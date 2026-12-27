@@ -3,6 +3,7 @@
 use crate::{
     HostError, NewSession, Tokens,
     http_util::{Csrf, check_form},
+    lang::t,
     pages::hidden,
     state::AppState,
 };
@@ -61,7 +62,16 @@ pub(crate) async fn allowed(state: &AppState, user: &str, client: &str) -> Resul
     }
 }
 
-pub(crate) const WARNING: &str = "<p class=\"alert\"><strong>Administrator access requested.</strong> This application will be able to administer the homeserver on your behalf, including managing other users and rooms.</p>\n";
+/// What the consent page says of a request for [`ADMIN_SCOPE`].
+pub(crate) fn warning() -> String {
+    format!(
+        "<p class=\"alert\">{}</p>\n",
+        t!(
+            "<strong>Administrator access requested.</strong> This app will be able to \
+             administer the homeserver on your behalf, including managing other users and rooms."
+        )
+    )
+}
 
 /// Bind privileged consent to the displayed request and the account that read it.
 pub(crate) fn confirmation(state: &AppState, csrf: &Csrf, request: &str, user: &str) -> String {

@@ -75,6 +75,8 @@ mod error;
 mod form;
 mod host;
 mod http_util;
+mod lang;
+pub use lang::page_language;
 mod login;
 mod metadata;
 mod oidc;

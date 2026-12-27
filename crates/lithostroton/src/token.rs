@@ -282,7 +282,7 @@ pub(crate) async fn start_session(
         user_id: user_id.to_owned(),
         device_id: device_id.to_owned(),
         client_id: client.client_id.clone(),
-        client_name: client.metadata.client_name.clone(),
+        client_name: client.metadata.shown_name(),
         scope: scope.to_owned(),
     };
     client::keep(state, client).await?;

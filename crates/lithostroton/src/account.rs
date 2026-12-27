@@ -315,7 +315,7 @@ async fn client_name(state: &AppState, client_id: Option<&str>) -> Option<String
         .await
         .ok()
         .flatten()
-        .and_then(|c| c.metadata.client_name)
+        .and_then(|c| c.metadata.shown_name())
 }
 
 fn session_name(d: &Device) -> String {

@@ -30,7 +30,8 @@ pub struct NewSession {
     /// The OAuth client the session is granted to. The host keeps it with the session and
     /// gives it back in [`Session::client_id`].
     pub client_id: String,
-    /// The client's name as it registered it (unverified), for the device's display name.
+    /// The name the client registered (unverified), for the device's display name: without
+    /// unseen characters, and cut off when it is long.
     pub client_name: Option<String>,
     /// The scope granted, space-separated. The host keeps it with the session and gives it
     /// back in [`Session::scope`].

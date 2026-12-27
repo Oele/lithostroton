@@ -293,14 +293,12 @@ pub(crate) fn field(error: Option<FormError>, id: &str, help: Option<&str>, focu
 pub(crate) fn client_card(state: &AppState, client: &Client, redirect_uri: Option<&str>) -> String {
     let m = &client.metadata;
     let name = m
-        .client_name
-        .as_deref()
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| t!("An app without a name"));
+        .shown_name()
+        .unwrap_or_else(|| t!("An app without a name").to_owned());
     let mut rows = format!(
         "<dt>{}</dt><dd><span class=\"uri\">{}</span></dd>\n",
         t!("Website"),
-        esc(&m.client_uri)
+        esc(&m.shown_website())
     );
     if let Some(uri) = redirect_uri {
         rows.push_str(&format!(
@@ -335,7 +333,7 @@ pub(crate) fn client_card(state: &AppState, client: &Client, redirect_uri: Optio
         "<section class=\"client\" aria-labelledby=\"client-name\">\n\
          <h2 id=\"client-name\">{name}</h2>\n<dl>\n{rows}</dl>\n\
          <p class=\"note\">{note}</p>\n</section>\n",
-        name = esc(name),
+        name = esc(&name),
         note = t!(
             "The name and website are what the app says about itself. {server} has not \
              verified them.",

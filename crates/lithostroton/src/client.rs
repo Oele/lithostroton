@@ -65,6 +65,59 @@ pub(crate) struct ClientMetadata {
     pub token_endpoint_auth_method: String,
 }
 
+/// The longest client name shown to people, in characters.
+const MAX_SHOWN_NAME: usize = 50;
+
+/// Whether a character is not seen itself, or turns the direction of the text around it. The
+/// joiners (U+200C, U+200D) are left: names in some scripts, and emoji, are written with them.
+fn is_unseen(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+impl ClientMetadata {
+    /// The name the client gave itself, as people see it: without unseen characters, and cut
+    /// off when it is long. A name is the client's own word: it has no room for a sentence that
+    /// speaks for the server, and does not turn the server's own words beside it around.
+    pub fn shown_name(&self) -> Option<String> {
+        let name: String = self
+            .client_name
+            .as_deref()?
+            .chars()
+            .filter(|c| !is_unseen(*c))
+            .collect();
+        let name = name.trim();
+        if name.chars().count() <= MAX_SHOWN_NAME {
+            return Some(name.to_owned()).filter(|n| !n.is_empty());
+        }
+        let start: String = name.chars().take(MAX_SHOWN_NAME - 1).collect();
+        Some(format!("{}…", start.trim_end()))
+    }
+
+    /// The host of the client's website, as people see it: a client's web pages, documents
+    /// and redirect URIs are all on it, while the rest of the URI says what the client likes.
+    /// A name in other letters than ASCII is in Punycode, so that it cannot pass for another.
+    pub fn shown_website(&self) -> String {
+        url::Url::parse(&self.client_uri)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .unwrap_or_default()
+    }
+}
+
 /// A registered client.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Client {
@@ -957,5 +1010,44 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn shown_names_are_names() {
+        let shown = |name: &str| {
+            let v = json!({
+                "client_uri": "https://app.example.com/",
+                "client_name": name,
+                "redirect_uris": ["https://app.example.com/cb"],
+            });
+            validate_metadata(&v, true, false).unwrap().shown_name()
+        };
+        for name in ["My App", "Élan 2", "برنامه\u{200c}ها", "👩\u{200d}💻 chat"] {
+            assert_eq!(shown(name).as_deref(), Some(name));
+        }
+        assert_eq!(
+            shown(" \u{202e}evil\u{2066} \u{200b}app\u{e0041}").as_deref(),
+            Some("evil app")
+        );
+        for empty in ["", "  ", "\u{200b}\u{202e}"] {
+            assert_eq!(shown(empty), None);
+        }
+        let long = shown(&"Verified by the server. ".repeat(10)).unwrap();
+        assert_eq!(long, "Verified by the server. Verified by the server. V…");
+        assert_eq!(shown(&"é".repeat(50)), Some("é".repeat(50)));
+        assert_eq!(shown(&"é".repeat(51)), Some("é".repeat(49) + "…"));
+    }
+
+    #[test]
+    fn shown_websites_are_hosts() {
+        for (uri, host) in [
+            ("https://app.example.com/", "app.example.com"),
+            ("https://evil.example/bank.example.com", "evil.example"),
+            ("https://ex\u{430}mple.com/", "xn--exmple-4nf.com"),
+        ] {
+            let v = json!({ "client_uri": uri, "redirect_uris": [uri] });
+            let m = validate_metadata(&v, true, false).unwrap();
+            assert_eq!(m.shown_website(), host);
+        }
     }
 }

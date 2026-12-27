@@ -473,6 +473,10 @@ pub(super) const TEXTS: &[(&str, &str)] = &[
     ),
     ("Create your account", "Maak je account aan"),
     (
+        "Use only the letters a to z, digits and . _ = - / +, without spaces. For example: anna.smith",
+        "Gebruik alleen de letters a tot en met z, cijfers en . _ = - / +, zonder spaties. Bijvoorbeeld: anna.smit",
+    ),
+    (
         "Your Matrix ID will be @username:{server}. It is the address by which others find you.",
         "Je Matrix-ID wordt @gebruikersnaam:{server}. Dat is het adres waarmee anderen je vinden.",
     ),

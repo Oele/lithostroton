@@ -471,6 +471,18 @@ struct Typed<'a> {
     send_email: SendEmail<'a>,
 }
 
+/// What the browser lets through as a new username, so that a name that cannot be one is
+/// refused before the form is sent and the passwords stay: Matrix's grammar for new user IDs,
+/// with what [`new_localpart`] takes off around it. The host has the last word.
+const USERNAME_PATTERN: &str = r"\s*@?[A-Za-z0-9._=\-\/+]+(:.*)?\s*";
+
+/// The localpart of a new account from what was typed: also of a whole Matrix ID, and in
+/// lowercase, as Matrix has no capitals in it.
+fn new_localpart(username: &str) -> String {
+    let u = username.trim().trim_start_matches('@');
+    u.split(':').next().unwrap_or(u).to_ascii_lowercase()
+}
+
 fn register_page(
     state: &AppState,
     csrf: &Csrf,
@@ -506,7 +518,9 @@ fn register_page(
         "{alert}{mail_form}{heading}<form method=\"post\" action=\"{action}\">\n{csrf}{next}\
          <label for=\"username\">{username_label}</label>\n\
          <input type=\"text\" id=\"username\" name=\"username\" value=\"{username}\" \
-         autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\" required{username_attrs}>\n\
+         autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\" \
+         pattern=\"{username_pattern}\" title=\"{username_rule}\" required{username_attrs}>\n\
+         <p class=\"note\" id=\"username-rule\">{username_rule}</p>\n\
          <p class=\"note\" id=\"username-help\">{username_help}</p>\n{mail_inputs}\
          <label for=\"password\">{password_label}</label>\n\
          <input type=\"password\" id=\"password\" name=\"password\" autocomplete=\"new-password\" \
@@ -517,6 +531,10 @@ fn register_page(
          {policy_fields}<div class=\"actions\"><button type=\"submit\">{create}</button></div>\n</form>\n\
          <p>{have_account}</p>\n",
         username_label = t!("Username"),
+        username_pattern = esc(USERNAME_PATTERN),
+        username_rule = esc(t!(
+            "Use only the letters a to z, digits and . _ = - / +, without spaces. For example: anna.smith"
+        )),
         username_help = t!(
             "Your Matrix ID will be @username:{server}. It is the address by which others find you.",
             server = esc(&state.config.server_name)
@@ -529,7 +547,7 @@ fn register_page(
             link = esc(&next.login_path(state))
         ),
         alert = form_alert(error),
-        username_attrs = field(error, "username", Some("username-help"), true),
+        username_attrs = field(error, "username", Some("username-rule username-help"), true),
         password_attrs = field(error, "password", password_help, false),
         password2_attrs = field(error, "password2", None, false),
         action = esc(&state.path("register")),
@@ -678,8 +696,7 @@ pub(crate) async fn register_submit(
             StatusCode::TOO_MANY_REQUESTS,
         );
     }
-    let localpart = username.trim().trim_start_matches('@');
-    let localpart = localpart.split(':').next().unwrap_or(localpart).to_owned();
+    let localpart = new_localpart(username);
     let mut evidence = match state
         .config
         .registration_policy
@@ -902,6 +919,14 @@ mod tests {
                 .into_owned()
                 .collect();
         assert_eq!(decoded, vec![("next".to_owned(), "x:a+b&c=d".to_owned())]);
+    }
+
+    #[test]
+    fn new_localparts() {
+        for typed in ["anna.smith", " @Anna.Smith:example.org ", "ANNA.SMITH"] {
+            assert_eq!(new_localpart(typed), "anna.smith");
+        }
+        assert_eq!(new_localpart("Anna Smith"), "anna smith");
     }
 
     #[test]

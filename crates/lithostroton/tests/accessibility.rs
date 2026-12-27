@@ -368,7 +368,7 @@ async fn registration_errors_are_tied_to_the_fields_and_keep_what_was_typed() {
     let page = b.get("register").await;
     assert_eq!(
         field(&page, "username").get("aria-describedby").unwrap(),
-        "username-help"
+        "username-rule username-help"
     );
     assert_eq!(
         field(&page, "password").get("aria-describedby").unwrap(),

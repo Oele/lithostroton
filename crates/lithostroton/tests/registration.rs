@@ -176,3 +176,44 @@ async fn required_mail_is_checked_when_self_registration_is_enabled() {
     };
     assert!(err.to_string().contains("AccountEmail"));
 }
+
+#[tokio::test]
+async fn a_username_is_explained_beforehand_and_taken_in_lowercase() {
+    let lab = Lab::with(|c| c.registration = true).await;
+    let mut b = lab.browser();
+    let form = b.get("register?next=account").await;
+    // the browser itself refuses what cannot be a username, which keeps the passwords
+    let rule = "Use only the letters a to z, digits and . _ = - / +, without spaces.";
+    assert!(
+        form.body
+            .contains(&format!("<p class=\"note\" id=\"username-rule\">{rule}")),
+        "{}",
+        form.body
+    );
+    assert!(
+        form.body.contains(&format!(
+            "pattern=\"\\s*@?[A-Za-z0-9._=\\-\\/+]+(:.*)?\\s*\" title=\"{rule}"
+        )),
+        "{}",
+        form.body
+    );
+    let r = b
+        .submit(
+            &form,
+            "register",
+            "username",
+            &[
+                ("username", "Anna.Smith "),
+                ("password", PASSWORD),
+                ("password2", PASSWORD),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let page = b.get(&r.location()).await;
+    assert!(
+        page.body.contains("@anna.smith:example.org"),
+        "{}",
+        page.body
+    );
+}

@@ -68,24 +68,46 @@ pub(crate) struct ClientMetadata {
 /// The longest client name shown to people, in characters.
 const MAX_SHOWN_NAME: usize = 50;
 
-/// Whether a character is not seen itself, or turns the direction of the text around it. The
-/// joiners (U+200C, U+200D) are left: names in some scripts, and emoji, are written with them.
+/// Whether a character is not seen: a control character, one that is passed over when text is
+/// shown (Unicode's `Default_Ignorable_Code_Point`: fillers, tags), one that only says something
+/// of the text around it (its category Cf, with the marks that turn the direction), or the blank
+/// of Braille. Not the [joiners](is_joiner).
 fn is_unseen(c: char) -> bool {
     c.is_control()
-        || matches!(
-            c,
-            '\u{ad}'
-                | '\u{61c}'
-                | '\u{180e}'
-                | '\u{200b}'
-                | '\u{200e}'
-                | '\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{feff}'
-                | '\u{fff9}'..='\u{fffb}'
-                | '\u{e0000}'..='\u{e007f}'
-        )
+        || !is_joiner(c)
+            && matches!(
+                u32::from(c),
+                0xad | 0x34f
+                    | 0x600..=0x605
+                    | 0x61c
+                    | 0x6dd
+                    | 0x70f
+                    | 0x890..=0x891
+                    | 0x8e2
+                    | 0x115f..=0x1160
+                    | 0x17b4..=0x17b5
+                    | 0x180b..=0x180f
+                    | 0x200b..=0x200f
+                    | 0x2028..=0x202e
+                    | 0x2060..=0x206f
+                    | 0x2800
+                    | 0x3164
+                    | 0xfeff
+                    | 0xffa0
+                    | 0xfff0..=0xfffb
+                    | 0x110bd
+                    | 0x110cd
+                    | 0x13430..=0x1343f
+                    | 0x1bca0..=0x1bca3
+                    | 0x1d173..=0x1d17a
+                    | 0xe0000..=0xe0fff
+            )
+}
+
+/// The joiners and variation selectors: not seen themselves, but names in some scripts, and
+/// emoji, are written with them.
+fn is_joiner(c: char) -> bool {
+    matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}')
 }
 
 impl ClientMetadata {
@@ -100,8 +122,11 @@ impl ClientMetadata {
             .filter(|c| !is_unseen(*c))
             .collect();
         let name = name.trim();
+        if name.chars().all(|c| c.is_whitespace() || is_joiner(c)) {
+            return None;
+        }
         if name.chars().count() <= MAX_SHOWN_NAME {
-            return Some(name.to_owned()).filter(|n| !n.is_empty());
+            return Some(name.to_owned());
         }
         let start: String = name.chars().take(MAX_SHOWN_NAME - 1).collect();
         Some(format!("{}…", start.trim_end()))
@@ -1022,14 +1047,26 @@ mod tests {
             });
             validate_metadata(&v, true, false).unwrap().shown_name()
         };
-        for name in ["My App", "Élan 2", "برنامه\u{200c}ها", "👩\u{200d}💻 chat"] {
+        for name in [
+            "My App",
+            "Élan 2",
+            "برنامه\u{200c}ها",
+            "👩\u{200d}💻 chat",
+            "❤\u{fe0f}",
+        ] {
             assert_eq!(shown(name).as_deref(), Some(name));
         }
         assert_eq!(
             shown(" \u{202e}evil\u{2066} \u{200b}app\u{e0041}").as_deref(),
             Some("evil app")
         );
-        for empty in ["", "  ", "\u{200b}\u{202e}"] {
+        for empty in [
+            "",
+            "  ",
+            "\u{200b}\u{202e}",
+            "\u{3164}\u{ffa0}\u{115f}\u{2800}",
+            "\u{200d} \u{fe0f}",
+        ] {
             assert_eq!(shown(empty), None);
         }
         let long = shown(&"Verified by the server. ".repeat(10)).unwrap();

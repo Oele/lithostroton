@@ -166,6 +166,11 @@ pub struct RateLimits {
     /// Password checks per username, whatever the address: against guessing one account's
     /// password from many addresses. Sign-ins by the account's verified email addresses
     /// count in a second bucket of this size, which answers as a wrong password when empty.
+    ///
+    /// Somebody else's wrong passwords count too, and so can keep the owner of the account from
+    /// signing in here. A host that knows better whose attempts they are may count them itself
+    /// and turn this off ([`RateLimit::unlimited`]). Over its limit it then has to answer as to
+    /// a wrong password, in the same time: anything else tells which account has an address.
     pub password_per_user: RateLimit,
     /// Requests to the token endpoint per client address. Over the limit a refresh is
     /// answered 503 rather than 429: the specification has clients treat a 4xx answer to a

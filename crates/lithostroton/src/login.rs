@@ -400,13 +400,11 @@ pub(crate) async fn login_submit(
         }
         Ok(_) => {
             tracing::info!("sign-in with a wrong username or password");
-            let message = if by_email.is_some() {
-                t!(
-                    "Wrong username or password. After several failed attempts, wait a minute before trying again."
-                )
-            } else {
-                t!("Wrong username or password.")
-            };
+            // Also of a name: a host that counts wrong passwords itself may refuse the right one
+            // for a while, and answers it as a wrong one.
+            let message = t!(
+                "Wrong username or password. After several failed attempts, wait a minute before trying again."
+            );
             let error = FormError::about(CREDENTIALS, message);
             return login_page(&state, &csrf, &next, Some(username), Some(error))
                 .status(StatusCode::BAD_REQUEST)

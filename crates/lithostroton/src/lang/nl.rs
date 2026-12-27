@@ -460,10 +460,6 @@ pub(super) const TEXTS: &[(&str, &str)] = &[
         "De gebruikersnaam of het wachtwoord klopt niet. Wacht na een paar mislukte pogingen een minuut voor je het opnieuw probeert.",
     ),
     (
-        "Wrong username or password.",
-        "De gebruikersnaam of het wachtwoord klopt niet.",
-    ),
-    (
         "Back to the page you were on",
         "Terug naar de pagina waar je was",
     ),

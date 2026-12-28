@@ -22,7 +22,7 @@ use crate::{
     host::Tokens,
     http_util::{Csrf, Peer, check_form, see_other},
     lang::t,
-    login::{Next, bad_form_back, host_failed, unavailable},
+    login::{Next, bad_form_back, unavailable},
     pages::{self, Back, FormError, Page, esc, field, form_alert, hidden},
     scope, session,
     state::{AppState, Poll},
@@ -186,7 +186,9 @@ async fn device_authorization(
         )
         .await?
     {
-        return Err(OAuthError::server_error());
+        return Err(OAuthError::server_error(
+            "the key of a new device code is taken",
+        ));
     }
     tracing::info!(
         client_id = %client.client_id,
@@ -409,23 +411,23 @@ pub(crate) async fn link_form(
     let (_, read) = match found {
         Ok(Some(g)) => g,
         Ok(None) => return invalid(),
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     };
     let grant = read.value;
     let next = Next::Link(code.clone());
     let current = match session::current(&state, &headers).await {
         Ok(Some(c)) => c,
         Ok(None) => return see_other(&next.login_path(&state)),
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     };
     let client = match client::find(&state, &grant.client_id).await {
         Ok(Some(c)) => c,
         Ok(None) => return invalid(),
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     };
     let existing = match state.host.devices(&current.user.user_id).await {
         Ok(devices) => devices.into_iter().any(|d| d.device_id == grant.device_id),
-        Err(e) => return host_failed(&state, e),
+        Err(e) => return unavailable(&state, e),
     };
     let csrf = Csrf::of(&state, &headers);
     let body = format!(
@@ -512,7 +514,7 @@ pub(crate) async fn link_submit(
     let current = match session::current(&state, &headers).await {
         Ok(Some(c)) => c,
         Ok(None) => return see_other(&Next::Link(code).login_path(&state)),
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     };
     // The same limit as on the code page: a signed-in user could guess codes here too. Its
     // errors are the code page's, which comes back with the code.
@@ -549,7 +551,7 @@ pub(crate) async fn link_submit(
     let (key, read) = match found {
         Ok(Some(g)) => g,
         Ok(None) => return gone(),
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     };
     let allow = form.get("action") == Some("allow");
     let mut grant = read.value.clone();
@@ -571,7 +573,7 @@ pub(crate) async fn link_submit(
     {
         Ok(true) => {}
         Ok(false) => return gone(),
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     }
     let _ = state.store.delete(KIND_USER_CODE, &code).await;
     if allow {

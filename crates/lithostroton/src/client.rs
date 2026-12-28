@@ -585,7 +585,7 @@ pub(crate) async fn register(
         .insert(KIND_CLIENT, &client.client_id, &client, expires)
         .await?
     {
-        return Err(OAuthError::server_error());
+        return Err(OAuthError::server_error("the ID of a new client is taken"));
     }
     if !state
         .store
@@ -609,7 +609,8 @@ pub(crate) async fn register(
 
 /// The key of [`KIND_CLIENT_DIGEST`] for a client with this metadata.
 fn digest_of(metadata: &ClientMetadata) -> Result<String, OAuthError> {
-    let canonical = serde_json::to_vec(metadata).map_err(|_| OAuthError::server_error())?;
+    let canonical = serde_json::to_vec(metadata)
+        .map_err(|_| OAuthError::server_error("a client's metadata does not encode"))?;
     Ok(crypto::s256(&String::from_utf8_lossy(&canonical)))
 }
 
@@ -650,7 +651,9 @@ pub(crate) async fn keep(state: &AppState, client: &Client) -> Result<(), OAuthE
             return keep_digest(state, &used).await;
         }
     }
-    Err(OAuthError::server_error())
+    Err(OAuthError::server_error(
+        "a client changed each time it was to be kept",
+    ))
 }
 
 /// Lets later registrations with the same metadata find a kept client. Where this fails, or a

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     crypto,
+    error::with_sources,
     form::Params,
     http_util::{Csrf, Peer, check_form, see_other},
     lang::t,
@@ -186,30 +187,33 @@ impl CaptchaVerification for Siteverify {
         if self.provider == CaptchaProvider::Hcaptcha {
             fields.push(("sitekey", site_key));
         }
-        let failure = || crate::HostError::Failed("the CAPTCHA service is unavailable".into());
+        let failure = |why: &str| {
+            crate::HostError::Failed(format!("the CAPTCHA service did not answer: {why}"))
+        };
+        let interrupted = |e: reqwest::Error| failure(&with_sources(&e));
         let mut reply = self
             .client
             .post(self.provider.widget().verify)
             .form(&fields)
             .send()
             .await
-            .map_err(|_| failure())?
+            .map_err(interrupted)?
             .error_for_status()
-            .map_err(|_| failure())?;
+            .map_err(interrupted)?;
         if reply
             .content_length()
             .is_some_and(|len| len > MAX_VERDICT as u64)
         {
-            return Err(failure());
+            return Err(failure("its answer is too long"));
         }
         let mut body = Vec::new();
-        while let Some(chunk) = reply.chunk().await.map_err(|_| failure())? {
+        while let Some(chunk) = reply.chunk().await.map_err(interrupted)? {
             if chunk.len() > MAX_VERDICT - body.len() {
-                return Err(failure());
+                return Err(failure("its answer is too long"));
             }
             body.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&body).map_err(|_| failure())
+        serde_json::from_slice(&body).map_err(|e| failure(&e.to_string()))
     }
 }
 
@@ -320,7 +324,7 @@ pub(crate) async fn gate(state: &AppState, headers: &HeaderMap, next: &Next) -> 
     {
         Ok(Some(_)) => None,
         Ok(None) => Some(challenge(state, config, csrf, next)),
-        Err(_) => Some(unavailable(state)),
+        Err(e) => Some(unavailable(state, e)),
     }
 }
 
@@ -340,7 +344,7 @@ pub(crate) async fn spend_mail(
         let read = match state.store.get::<Proof>(KIND, &key).await {
             Ok(Some(read)) if read.value.mails < MAILS_PER_PROOF => read,
             Ok(_) => return Some(challenge(state, config, csrf, next)),
-            Err(_) => return Some(unavailable(state)),
+            Err(e) => return Some(unavailable(state, e)),
         };
         let spent = Proof {
             mails: read.value.mails + 1,
@@ -354,7 +358,7 @@ pub(crate) async fn spend_mail(
             Ok(true) => return None,
             // another request of this browser counted first: count again
             Ok(false) => {}
-            Err(_) => return Some(unavailable(state)),
+            Err(e) => return Some(unavailable(state, e)),
         }
     }
 }
@@ -373,7 +377,7 @@ pub(crate) async fn consume(
     {
         Ok(Some(_)) => None,
         Ok(None) => Some(challenge(state, config, csrf, next)),
-        Err(_) => Some(unavailable(state)),
+        Err(e) => Some(unavailable(state, e)),
     }
 }
 
@@ -423,7 +427,7 @@ pub(crate) async fn submit(
     match config.verifier.verify(&config.site_key, token).await {
         Ok(v) if config.accepts(&state, &v) => {}
         Ok(_) => return again(unsolved, StatusCode::BAD_REQUEST),
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     }
     // Some services only converge on single-use after a brief delay. Enforce it in our store too.
     let expires = Some(state.now() + TTL);
@@ -440,14 +444,11 @@ pub(crate) async fn submit(
         Ok(true) => {}
         // a used answer: of a form sent twice, or replayed
         Ok(false) => return again(unsolved, StatusCode::BAD_REQUEST),
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     }
     let csrf = Csrf::of(&state, &headers);
-    if renew(&state, &proof_key(&state, config, &csrf, &next))
-        .await
-        .is_err()
-    {
-        return unavailable(&state);
+    if let Err(e) = renew(&state, &proof_key(&state, config, &csrf, &next)).await {
+        return unavailable(&state, e);
     }
     see_other(&next.register_path(&state))
 }

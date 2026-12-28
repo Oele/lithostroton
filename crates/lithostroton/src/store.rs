@@ -52,7 +52,8 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::clock::Clock;
 
-/// Why the store could not do what was asked.
+/// Why the store could not do what was asked, for the log. Leave the value out: it may be what a
+/// user typed.
 #[derive(Debug, thiserror::Error)]
 #[error("store: {0}")]
 pub struct StoreError(pub String);

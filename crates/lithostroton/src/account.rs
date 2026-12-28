@@ -22,9 +22,7 @@ use crate::{
     host::{AccountDeactivation, Device, HostError},
     http_util::{Csrf, MONTHS, Peer, SESSION_COOKIE, check_form, civil, see_other, set_cookie},
     lang::{Lang, t},
-    login::{
-        AccountPage, Next, bad_form_back, host_failed, is_device_ref, unavailable, username_key,
-    },
+    login::{AccountPage, Next, bad_form_back, is_device_ref, unavailable, username_key},
     pages::{self, Back, FormError, Page, esc, field, form_alert, hidden},
     session::{self, Current},
     state::AppState,
@@ -71,7 +69,7 @@ pub(crate) async fn signed_in(
     match session::current(state, headers).await {
         Ok(Some(c)) => Ok(c),
         Ok(None) => Err(see_other(&Next::Account(page).login_path(state))),
-        Err(_) => Err(unavailable(state)),
+        Err(e) => Err(unavailable(state, e)),
     }
 }
 
@@ -300,7 +298,7 @@ pub(crate) async fn profile_submit(
                 .status(StatusCode::BAD_REQUEST)
                 .render(&state);
         }
-        Err(e) => return host_failed(&state, e),
+        Err(e) => return unavailable(&state, e),
     }
     tracing::info!(user_id = %current.user.user_id, "display name changed");
     current.user.display_name = name.map(str::to_owned);
@@ -364,7 +362,7 @@ pub(crate) async fn sessions(State(state): State<AppState>, headers: HeaderMap) 
     };
     let devices = match state.host.devices(&current.user.user_id).await {
         Ok(d) => d,
-        Err(e) => return host_failed(&state, e),
+        Err(e) => return unavailable(&state, e),
     };
     let csrf = Csrf::of(&state, &headers);
     let mut list = String::new();
@@ -448,7 +446,7 @@ pub(crate) async fn session_view(
     let device = match find_device(&state, &current.user.user_id, &device_id).await {
         Ok(Some(d)) => d,
         Ok(None) => return no_such_session(&state, &csrf, &current),
-        Err(e) => return host_failed(&state, e),
+        Err(e) => return unavailable(&state, e),
     };
     let body = format!(
         "<div class=\"card\"><h2>{name}</h2>\n{details}</div>\n\
@@ -481,7 +479,7 @@ pub(crate) async fn sign_out_form(
     let device = match find_device(&state, &current.user.user_id, &device_id).await {
         Ok(Some(d)) => d,
         Ok(None) => return no_such_session(&state, &csrf, &current),
-        Err(e) => return host_failed(&state, e),
+        Err(e) => return unavailable(&state, e),
     };
     let body = format!(
         "<div class=\"card\"><h2>{name}</h2>\n{details}</div>\n\
@@ -529,14 +527,14 @@ pub(crate) async fn sign_out_submit(
     match find_device(&state, &current.user.user_id, device_id).await {
         Ok(Some(_)) => {}
         Ok(None) => return no_such_session(&state, &csrf, &current),
-        Err(e) => return host_failed(&state, e),
+        Err(e) => return unavailable(&state, e),
     }
     if let Err(e) = state
         .host
         .end_session(&current.user.user_id, device_id)
         .await
     {
-        return host_failed(&state, e);
+        return unavailable(&state, e);
     }
     tracing::info!(user_id = %current.user.user_id, device_id, "session signed out from the account page");
     see_other(&account_path(&state, AccountPage::Sessions))
@@ -676,7 +674,7 @@ pub(crate) async fn password_submit(
     match confirm_password(&state, &peer, &current.user.user_id, form.get("current")).await {
         Ok(()) => {}
         Err(Ok(msg)) => return refuse(FormError::about(&["current"], msg)),
-        Err(Err(e)) => return host_failed(&state, e),
+        Err(Err(e)) => return unavailable(&state, e),
     }
     match state.host.set_password(&current.user.user_id, new).await {
         Ok(()) => {}
@@ -686,13 +684,13 @@ pub(crate) async fn password_submit(
                 "This server does not let you change your password here."
             )));
         }
-        Err(e) => return host_failed(&state, e),
+        Err(e) => return unavailable(&state, e),
     }
     tracing::info!(user_id = %current.user.user_id, "password changed");
     // other browsers signed in to these pages are signed out; this one gets a new session
     let cookie = match session::restart_all(&state, &headers, &current.user.user_id).await {
         Ok(c) => c,
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     };
     let mut message = format!(
         "<p>{}</p>\n",
@@ -876,15 +874,15 @@ pub(crate) async fn deactivate_submit(
             .status(StatusCode::BAD_REQUEST)
             .render(&state);
         }
-        Err(Err(e)) => return host_failed(&state, e),
+        Err(Err(e)) => return unavailable(&state, e),
     }
     // Revoke browser sessions first, so a failed store write cannot leave any valid after
     // the irreversible host operation. The host revokes device sessions in its transaction.
-    if session::invalidate_all(&state, user_id).await.is_err() {
-        return unavailable(&state);
+    if let Err(e) = session::invalidate_all(&state, user_id).await {
+        return unavailable(&state, e);
     }
     if let Err(e) = host.deactivate_account(user_id, erase).await {
-        return host_failed(&state, e);
+        return unavailable(&state, e);
     }
     tracing::info!(user_id, "account deactivated");
     Page::new(
@@ -998,14 +996,14 @@ pub(crate) async fn cross_signing_submit(
             .status(StatusCode::BAD_REQUEST)
             .render(&state);
         }
-        Err(Err(e)) => return host_failed(&state, e),
+        Err(Err(e)) => return unavailable(&state, e),
     }
     if let Err(e) = state
         .host
         .allow_cross_signing_reset(&current.user.user_id)
         .await
     {
-        return host_failed(&state, e);
+        return unavailable(&state, e);
     }
     tracing::info!(user_id = %current.user.user_id, "cross-signing reset allowed");
     page(

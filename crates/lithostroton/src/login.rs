@@ -8,13 +8,13 @@
 use axum::{
     body::Bytes,
     extract::{Query, State},
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 
 use crate::{
-    error::OAuthError,
+    error::Logged,
     form::Params,
     host::{Availability, HostError, NewUser},
     http_util::{Csrf, Peer, check_form, see_other},
@@ -326,7 +326,7 @@ pub(crate) async fn login_submit(
     let verified_id = if let Some((mail, address)) = by_email {
         match mail.verified_user(address).await {
             Ok(id) => id,
-            Err(e) => return host_failed(&state, e),
+            Err(e) => return unavailable(&state, e),
         }
     } else {
         None
@@ -364,7 +364,7 @@ pub(crate) async fn login_submit(
         .unwrap_or_else(|| session::probable_user_id(&state, identifier));
     let mut generation = match session::generation(&state, &expected).await {
         Ok(g) => g,
-        Err(e) => return oauth_failed(&state, e),
+        Err(e) => return unavailable(&state, e),
     };
     let check = async || match state.host.account_email() {
         Some(mail) => mail
@@ -385,7 +385,7 @@ pub(crate) async fn login_submit(
         let user_id = user.user_id.clone();
         generation = match session::generation(&state, &user_id).await {
             Ok(g) => g,
-            Err(e) => return oauth_failed(&state, e),
+            Err(e) => return unavailable(&state, e),
         };
         checked = check()
             .await
@@ -410,7 +410,7 @@ pub(crate) async fn login_submit(
                 .status(StatusCode::BAD_REQUEST)
                 .render(&state);
         }
-        Err(e) => return host_failed(&state, e),
+        Err(e) => return unavailable(&state, e),
     };
     match session::start_versioned(
         &state,
@@ -427,7 +427,7 @@ pub(crate) async fn login_submit(
             resp.headers_mut().append(http::header::SET_COOKIE, cookie);
             resp
         }
-        Err(e) => oauth_failed(&state, e),
+        Err(e) => unavailable(&state, e),
     }
 }
 
@@ -453,7 +453,7 @@ pub(crate) async fn logout(
             resp.headers_mut().append(http::header::SET_COOKIE, cookie);
             resp
         }
-        Err(e) => oauth_failed(&state, e),
+        Err(e) => unavailable(&state, e),
     }
 }
 
@@ -719,7 +719,7 @@ pub(crate) async fn register_submit(
                 StatusCode::BAD_REQUEST,
             );
         }
-        Err(e) => return host_failed(&state, e),
+        Err(e) => return unavailable(&state, e),
     }
     // The CAPTCHA proof checked above lives as long as every code it sent, so consuming it
     // after the email proof does not fail on time and leave the user without either.
@@ -731,7 +731,7 @@ pub(crate) async fn register_submit(
                 StatusCode::BAD_REQUEST,
             );
         }
-        Err(e) => return host_failed(&state, e),
+        Err(e) => return unavailable(&state, e),
     };
     evidence.verified_email = verified_email.as_deref();
     if let Some(page) = crate::captcha::consume(&state, &headers, &next).await {
@@ -803,7 +803,7 @@ pub(crate) async fn register_submit(
             resp.headers_mut().append(http::header::SET_COOKIE, cookie);
             resp
         }
-        Err(e) => oauth_failed(&state, e),
+        Err(e) => unavailable(&state, e),
     }
 }
 
@@ -829,29 +829,16 @@ pub(crate) fn bad_form_back(state: &AppState, back: Back) -> Response {
     )
 }
 
-pub(crate) fn host_failed(state: &AppState, e: HostError) -> Response {
-    tracing::error!(error = %e, "the homeserver failed a call");
+/// The page for what the server could not do. It says no more than that; the reason is for the
+/// log.
+pub(crate) fn unavailable(state: &AppState, why: impl Into<Logged>) -> Response {
+    let Logged = why.into();
     pages::error(
         state,
         StatusCode::SERVICE_UNAVAILABLE,
         t!("Something went wrong"),
         t!("The server could not complete this. Try again in a moment."),
     )
-}
-
-pub(crate) fn oauth_failed(state: &AppState, _e: OAuthError) -> Response {
-    pages::error(
-        state,
-        StatusCode::SERVICE_UNAVAILABLE,
-        t!("Something went wrong"),
-        t!("The server could not complete this. Try again in a moment."),
-    )
-}
-
-/// The response to a page request when the store or the host failed while looking for the
-/// browser's session.
-pub(crate) fn unavailable(state: &AppState) -> Response {
-    oauth_failed(state, OAuthError::server_error()).into_response()
 }
 
 #[cfg(test)]

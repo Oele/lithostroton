@@ -149,7 +149,9 @@ pub enum HostError {
     /// has it.
     #[error("refused: {0}")]
     Refused(String),
-    /// Anything else (the database is unreachable). Clients get a 5xx and try again later.
+    /// Anything else (the database is unreachable). Clients get a 5xx and try again later. The
+    /// text goes to the log and not to the user; it should say what was being done and why that
+    /// failed, without what the user typed (some databases quote it).
     #[error("{0}")]
     Failed(String),
 }

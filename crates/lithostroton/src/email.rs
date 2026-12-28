@@ -403,7 +403,7 @@ pub(crate) async fn address_form(State(state): State<AppState>, headers: HeaderM
     };
     let addresses = match mail.addresses(&current.user.user_id).await {
         Ok(a) => a,
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     };
     let csrf = Csrf::of(&state, &headers);
     address_page(&state, &csrf, &current, &addresses, None).render(&state)
@@ -421,7 +421,7 @@ async fn address_answered(
 ) -> Response {
     let addresses = match mail.addresses(&current.user.user_id).await {
         Ok(a) => a,
-        Err(_) => return unavailable(state),
+        Err(e) => return unavailable(state, e),
     };
     let csrf = Csrf::of(state, headers);
     address_page(state, &csrf, current, &addresses, Some(answer))
@@ -509,7 +509,7 @@ pub(crate) async fn address_submit(
         Err(Ok(message)) => {
             return refuse(&[&current_field], message, StatusCode::BAD_REQUEST).await;
         }
-        Err(Err(_)) => return unavailable(&state),
+        Err(Err(e)) => return unavailable(&state, e),
     }
     match action {
         "send" => {
@@ -522,12 +522,11 @@ pub(crate) async fn address_submit(
                 .await;
             }
             let code = EmailCode::new(&state, "account/email");
-            if mail
+            if let Err(e) = mail
                 .enqueue_verification(&address, EmailVerification::Account(user_id), &code)
                 .await
-                .is_err()
             {
-                return unavailable(&state);
+                return unavailable(&state, e);
             }
             // the next step, filled in: no address in a URL, and none to type again
             let sent = Answer::Sent(&address);
@@ -558,12 +557,12 @@ pub(crate) async fn address_submit(
                     )
                     .await
                 }
-                Err(_) => unavailable(&state),
+                Err(e) => unavailable(&state, e),
             }
         }
         _ => match mail.remove_address(user_id, &address).await {
             Ok(()) => see_other(&state.path("account/email")),
-            Err(_) => unavailable(&state),
+            Err(e) => unavailable(&state, e),
         },
     }
 }
@@ -692,12 +691,11 @@ pub(crate) async fn recover_submit(
                 );
             };
             if allow_mail(&state, &peer, &address, MailPurpose::Recovery)
-                && mail
+                && let Err(e) = mail
                     .enqueue_reset(&address, &EmailCode::new(&state, "recover"))
                     .await
-                    .is_err()
             {
-                tracing::warn!("the homeserver failed to enqueue an email recovery request");
+                tracing::warn!(error = %e, "the homeserver failed to enqueue an email recovery request");
             }
             // the address as the user typed it (normalized), whether or not an account has it
             recovery_page(&state, &headers, Some(Answer::Sent(&address))).render(&state)
@@ -739,12 +737,12 @@ pub(crate) async fn recover_submit(
             let user_id = match mail.claim_reset(&digest, state.now()).await {
                 Ok(Some(id)) => id,
                 Ok(None) => return invalid(),
-                Err(_) => return unavailable(&state),
+                Err(e) => return unavailable(&state, e),
             };
             // Failure to reach the browser store must not leave active browser sessions
             // after a password reset. The host checks the claim again in its transaction.
-            if session::invalidate_all(&state, &user_id).await.is_err() {
-                return unavailable(&state);
+            if let Err(e) = session::invalidate_all(&state, &user_id).await {
+                return unavailable(&state, e);
             }
             match mail
                 .reset_password(&user_id, &digest, new, state.now())
@@ -768,7 +766,7 @@ pub(crate) async fn recover_submit(
                     &t!("{reason} Request a new code to try again.", reason = reason),
                     StatusCode::BAD_REQUEST,
                 ),
-                Err(_) => unavailable(&state),
+                Err(e) => unavailable(&state, e),
             }
         }
         _ => bad_form_back(&state, back()),

@@ -181,7 +181,10 @@ pub(crate) async fn send(
         return pages::not_found(&state);
     }
     let Some(mail) = state.host.account_email() else {
-        return unavailable(&state);
+        return unavailable(
+            &state,
+            "registration asks for an email address, and the homeserver has no mail",
+        );
     };
     let Ok(form) = Params::parse(&body) else {
         return bad_form_back(
@@ -206,7 +209,7 @@ pub(crate) async fn send(
     let address = match eligible_address(&state, &form) {
         Ok(address) => address,
         Err(HostError::Refused(reason)) => return refuse(&reason, StatusCode::BAD_REQUEST),
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     };
     if !allow_mail(&state, &peer, &address, MailPurpose::Registration) {
         return refuse(
@@ -223,13 +226,14 @@ pub(crate) async fn send(
         return r;
     }
     let csrf = Csrf::of(&state, &headers);
-    if save(&state, &csrf, &address, &code).await.is_err()
-        || mail
-            .enqueue_verification(&address, EmailVerification::Registration, &code)
-            .await
-            .is_err()
+    if let Err(e) = save(&state, &csrf, &address, &code).await {
+        return unavailable(&state, e);
+    }
+    if let Err(e) = mail
+        .enqueue_verification(&address, EmailVerification::Registration, &code)
+        .await
     {
-        return unavailable(&state);
+        return unavailable(&state, e);
     }
     // the next step, filled in: no address in a URL, and none to type again
     register_after_code(&state, &csrf, &next, &address)

@@ -78,7 +78,9 @@ impl OAuthError {
             "The device code has expired.",
         )
     }
-    pub fn server_error() -> OAuthError {
+    /// Something that should not happen; `why` is for the log only.
+    pub fn server_error(why: &'static str) -> OAuthError {
+        tracing::error!(why, "a request could not be completed");
         OAuthError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
@@ -138,7 +140,7 @@ impl From<HostError> for OAuthError {
         match e {
             HostError::Refused(reason) => OAuthError::invalid_grant(reason),
             other => {
-                tracing::error!(error = %other, "the homeserver failed a call");
+                let Logged = other.into();
                 OAuthError::temporarily_unavailable(None)
             }
         }
@@ -147,7 +149,62 @@ impl From<HostError> for OAuthError {
 
 impl From<StoreError> for OAuthError {
     fn from(e: StoreError) -> OAuthError {
-        tracing::error!(error = %e, "the store failed");
+        let Logged = e.into();
         OAuthError::temporarily_unavailable(None)
     }
+}
+
+/// Why a request could not be answered has been written to the log. A page that says no more
+/// than that something went wrong asks for one, so that the reason is not lost.
+pub(crate) struct Logged;
+
+impl From<HostError> for Logged {
+    fn from(e: HostError) -> Logged {
+        tracing::error!(error = %e, "the homeserver failed a call");
+        Logged
+    }
+}
+
+impl From<StoreError> for Logged {
+    fn from(e: StoreError) -> Logged {
+        tracing::error!(error = %e, "the store failed");
+        Logged
+    }
+}
+
+/// A server error was logged when it was made. Any other is an answer for a client, and it is
+/// not expected where a page has to be made.
+impl From<OAuthError> for Logged {
+    fn from(e: OAuthError) -> Logged {
+        if !e.status.is_server_error() {
+            tracing::error!(
+                error = e.error,
+                description = e.description,
+                "a request could not be completed"
+            );
+        }
+        Logged
+    }
+}
+
+impl From<&'static str> for Logged {
+    fn from(why: &'static str) -> Logged {
+        tracing::error!(why, "a request could not be completed");
+        Logged
+    }
+}
+
+/// An error with what is behind it, for the log: many errors say no more than what was being
+/// done.
+pub(crate) fn with_sources(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut next = e.source();
+    while let Some(e) = next {
+        let this = e.to_string();
+        if !text.contains(&this) {
+            text = format!("{text}: {this}");
+        }
+        next = e.source();
+    }
+    text
 }

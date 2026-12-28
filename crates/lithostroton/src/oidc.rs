@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     HostError, OidcProvider, User, VerifiedIdentity, account, crypto,
+    error::Logged,
     form::Params,
     http_util::{CSRF_COOKIE, Csrf, Peer, SESSION_COOKIE, check_form, cookie, see_other},
     lang::t,
@@ -200,12 +201,12 @@ async fn confirm(
                 identities_back(state),
             ))));
         }
-        Err(_) => return Err(Unconfirmed::Response(Box::new(unavailable(state)))),
+        Err(e) => return Err(Unconfirmed::Response(Box::new(unavailable(state, e)))),
     };
     match account::confirm_password(state, peer, user_id, form.get("current")).await {
         Ok(()) => Ok(revision),
         Err(Ok(message)) => Err(Unconfirmed::Message(message)),
-        Err(Err(_)) => Err(Unconfirmed::Response(Box::new(unavailable(state)))),
+        Err(Err(e)) => Err(Unconfirmed::Response(Box::new(unavailable(state, e)))),
     }
 }
 
@@ -271,7 +272,7 @@ pub(crate) async fn identities(State(state): State<AppState>, headers: HeaderMap
     let csrf = Csrf::of(&state, &headers);
     let links = match host.linked(&current.user.user_id).await {
         Ok(links) => links,
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     };
     identities_page(&state, &csrf, &current, links, None).render(&state)
 }
@@ -298,7 +299,7 @@ async fn identities_refused(
 ) -> Response {
     let links = match host.linked(&current.user.user_id).await {
         Ok(links) => links,
-        Err(_) => return unavailable(state),
+        Err(e) => return unavailable(state, e),
     };
     // the form's password field, by the place of its link on the page, or the provider's ID
     let field = match refusal {
@@ -381,7 +382,7 @@ pub(crate) async fn unlink(
             )
             .await
         }
-        Err(_) => unavailable(&state),
+        Err(e) => unavailable(&state, e),
     }
 }
 
@@ -517,7 +518,7 @@ pub(crate) async fn start(
                             t!("Go back to the application and start signing in again."),
                         );
                     }
-                    Err(_) => return unavailable(&state),
+                    Err(e) => return unavailable(&state, e),
                 }
             } else {
                 false
@@ -542,7 +543,7 @@ pub(crate) async fn start(
         .await
     {
         Ok(url) => url,
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     };
     let lifetime = MAX_TIME.min(state.config.lifetimes.authorization_request);
     match state
@@ -563,7 +564,8 @@ pub(crate) async fn start(
             );
             r
         }
-        _ => unavailable(&state),
+        Ok(false) => unavailable(&state, "the key of a new external sign-in is taken"),
+        Err(e) => unavailable(&state, e),
     }
 }
 
@@ -647,7 +649,8 @@ async fn complete(state: &AppState, id: &str, headers: &HeaderMap, query: &str) 
     let pending = match state.store.take::<Pending>(KIND, &derive(b"store")).await {
         Ok(Some(p)) => p,
         Ok(None) => return invalid("no such flow for this browser"),
-        Err(_) => {
+        Err(e) => {
+            let Logged = e.into();
             tracing::warn!(provider = %id, reason = "store error", "external sign-in failed");
             return callback_error(
                 state,
@@ -689,7 +692,7 @@ async fn complete(state: &AppState, id: &str, headers: &HeaderMap, query: &str) 
         tracing::warn!(provider = %id, reason, "external sign-in refused");
         rejected()
     };
-    let failed = |reason: &'static str| {
+    let failed = |reason: &'static str, _: Logged| {
         tracing::warn!(provider = %id, reason, "external sign-in failed");
         callback_error(
             state,
@@ -759,7 +762,7 @@ async fn complete(state: &AppState, id: &str, headers: &HeaderMap, query: &str) 
             match session::current(state, headers).await {
                 Ok(Some(c)) if c.user.user_id == user_id => {}
                 Ok(_) => return refused("link for a user no longer signed in"),
-                Err(_) => return failed("session error"),
+                Err(e) => return failed("session error", e.into()),
             }
             match host.link(&user_id, &identity, &revision).await {
                 Ok(true) => {
@@ -785,7 +788,7 @@ async fn complete(state: &AppState, id: &str, headers: &HeaderMap, query: &str) 
                         back(),
                     )
                 }
-                Err(_) => failed("homeserver error"),
+                Err(e) => failed("homeserver error", e.into()),
             }
         }
         Intent::Login { next } => {
@@ -804,13 +807,13 @@ async fn complete(state: &AppState, id: &str, headers: &HeaderMap, query: &str) 
                         back(),
                     );
                 }
-                Err(_) => return failed("homeserver error"),
+                Err(e) => return failed("homeserver error", e.into()),
             };
             let next = Next::parse(Some(&next));
             let authenticated_for = next.authorization_request().filter(|_| pending.force_login);
             let cookie = match session::start(state, &user.user_id, authenticated_for).await {
                 Ok(c) => c,
-                Err(_) => return failed("session error"),
+                Err(e) => return failed("session error", e.into()),
             };
             tracing::info!(user_id = %user.user_id, provider = %id, "signed in with an external identity");
             let mut r = see_other(&next.path(state));

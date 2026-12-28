@@ -112,7 +112,10 @@ async fn read_epoch(state: &AppState, user_id: &str) -> Result<Option<Epoch>, OA
         .0
         .get(KIND_EPOCH, user_id)
         .await?
-        .map(|raw| serde_json::from_slice(&raw).map_err(|_| OAuthError::server_error()))
+        .map(|raw| {
+            serde_json::from_slice(&raw)
+                .map_err(|_| OAuthError::server_error("a revocation marker does not decode"))
+        })
         .transpose()
 }
 

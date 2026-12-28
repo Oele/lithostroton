@@ -20,7 +20,7 @@ use crate::{
     form::Params,
     http_util::{Csrf, Peer, check_form, see_other},
     lang::t,
-    login::{Next, bad_form, bad_form_back, host_failed, is_ref, oauth_failed, unavailable},
+    login::{Next, bad_form, bad_form_back, is_ref, unavailable},
     pages::{self, Back, Page, esc, hidden},
     scope::{self, MatrixScope},
     session,
@@ -175,7 +175,7 @@ pub(crate) async fn authorize(
         Ok(None) => {
             return bad_request_page(&state, t!("The application is not registered here."));
         }
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     };
     let Some(redirect_uri) = params.get("redirect_uri") else {
         return bad_request_page(
@@ -278,7 +278,7 @@ pub(crate) async fn authorize(
 
     let current = match session::current(&state, &headers).await {
         Ok(c) => c,
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     };
     if prompts.contains(&"none") {
         // nothing may be shown to the user, and consent is always asked
@@ -298,7 +298,8 @@ pub(crate) async fn authorize(
         .await
     {
         Ok(true) => {}
-        _ => return unavailable(&state),
+        Ok(false) => return unavailable(&state, "the ID of a new authorization request is taken"),
+        Err(e) => return unavailable(&state, e),
     }
     let next = Next::Authorize(id);
     if create {
@@ -350,13 +351,13 @@ pub(crate) async fn consent_form(
     let request = match state.store.get::<AuthRequest>(KIND_REQUEST, &id).await {
         Ok(Some(r)) => r.value,
         Ok(None) => return expired_page(&state),
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     };
     let next = Next::Authorize(id.clone());
     let current = match session::current(&state, &headers).await {
         Ok(Some(c)) => c,
         Ok(None) => return see_other(&next.login_path(&state)),
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     };
     if request.require_login && current.session.authenticated_for.as_deref() != Some(&id) {
         return see_other(&next.login_path(&state));
@@ -364,13 +365,13 @@ pub(crate) async fn consent_form(
     let client = match client::find(&state, &request.client_id).await {
         Ok(Some(c)) => c,
         Ok(None) => return expired_page(&state),
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     };
     let existing = match state.host.devices(&current.user.user_id).await {
         Ok(devices) => devices
             .into_iter()
             .any(|d| d.device_id == request.device_id),
-        Err(e) => return host_failed(&state, e),
+        Err(e) => return unavailable(&state, e),
     };
     let csrf = Csrf::of(&state, &headers);
     let admin = request
@@ -390,7 +391,7 @@ pub(crate) async fn consent_form(
                     "Administrator access is not available for this account and application.",
                 );
             }
-            Err(_) => return unavailable(&state),
+            Err(e) => return unavailable(&state, e),
         }
     }
     let body = format!(
@@ -504,12 +505,12 @@ pub(crate) async fn consent_submit(
     let current = match session::current(&state, &headers).await {
         Ok(Some(c)) => c,
         Ok(None) => return see_other(&Next::Authorize(id.to_owned()).login_path(&state)),
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     };
     let entry = match state.store.get::<AuthRequest>(KIND_REQUEST, id).await {
         Ok(Some(r)) => r,
         Ok(None) => return expired_page(&state),
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     };
     let request = entry.value;
     if request.require_login && current.session.authenticated_for.as_deref() != Some(id) {
@@ -523,12 +524,12 @@ pub(crate) async fn consent_submit(
     {
         Ok(true) => {}
         Ok(false) => return expired_page(&state),
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     }
     let client = match client::find(&state, &request.client_id).await {
         Ok(Some(c)) => c,
         Ok(None) => return expired_page(&state),
-        Err(_) => return unavailable(&state),
+        Err(e) => return unavailable(&state, e),
     };
     match form.get("action") {
         Some("allow") => {}
@@ -552,7 +553,7 @@ pub(crate) async fn consent_submit(
         let permitted =
             match crate::admin::allowed(&state, &current.user.user_id, &client.client_id).await {
                 Ok(p) => p,
-                Err(_) => return unavailable(&state),
+                Err(e) => return unavailable(&state, e),
             };
         if !permitted
             || !crate::admin::confirmed(
@@ -589,7 +590,7 @@ pub(crate) async fn consent_submit(
                 &[("code", &code)],
             )
         }
-        Err(e) => oauth_failed(&state, e),
+        Err(e) => unavailable(&state, e),
     }
 }
 

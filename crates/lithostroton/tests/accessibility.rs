@@ -656,7 +656,7 @@ async fn email_address_errors_are_tied_to_the_fields_and_keep_the_address() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
     assert_tied_to_error(&r, "verify-code", true);
     assert_untouched_by_error(&r, "verify-address");
-    let wrong = "A".repeat(43);
+    let wrong = "BBBB-BBBB-BBBB-BBBB".to_owned();
     let r = post(
         &mut b,
         &[

@@ -18,8 +18,14 @@ use crate::{
     state::AppState,
 };
 
+/// The letters in an email code: about 69 bits, which cannot be guessed while it lives, neither
+/// in the forms nor from the digest in a database.
+const EMAIL_CODE_LEN: usize = 16;
+
 /// A message for delivery through the homeserver's mail queue. The URL opens a form.
-/// The user pastes the code into it. Keep the code out of URLs, logs and database proofs.
+/// The user puts the code into it: letters in groups of four, as in `WDJB-MJHT-BCDF-GHJK`, since
+/// the mail may be on another device than the form. Capitals, dashes and spaces do not matter
+/// there. Keep the code out of URLs, logs and database proofs.
 #[derive(Clone)]
 pub struct EmailCode {
     pub code: String,
@@ -30,7 +36,7 @@ pub struct EmailCode {
 impl EmailCode {
     pub(crate) fn new(state: &AppState, page: &str) -> Self {
         Self {
-            code: crypto::random_secret(),
+            code: crypto::shown_letter_code(&crypto::letter_code(EMAIL_CODE_LEN)),
             page: state.url(page),
             expires_at: state.now() + state.config.lifetimes.email_code,
         }
@@ -38,7 +44,7 @@ impl EmailCode {
 
     /// The digest to retain for verification. A database proof cannot be presented in a form.
     pub fn digest(&self) -> String {
-        crypto::secret_key(&self.code)
+        crypto::secret_key(&self.code.replace('-', ""))
     }
 }
 
@@ -202,9 +208,13 @@ pub(crate) fn allow_mail(
             .is_ok()
 }
 
+/// The digest ([`EmailCode::digest`]) of an email code as typed, if it can be one.
+pub(crate) fn typed_digest(typed: &str) -> Option<String> {
+    crypto::typed_letter_code(typed, EMAIL_CODE_LEN).map(|code| crypto::secret_key(&code))
+}
+
 fn proof_digest(form: &Params) -> Option<String> {
-    let code = form.get("code")?.trim();
-    (code.len() == 43 && crate::login::is_ref(code)).then(|| crypto::secret_key(code))
+    typed_digest(form.get("code")?)
 }
 
 /// A refused form of a page with several forms: which form (its action, which also prefixes
@@ -367,7 +377,7 @@ fn address_page(
          <h2>{verify_heading}</h2>{verify_alert}{sent}<form method=\"post\" action=\"{path}\">{token}{verify}{verify_address}\
          <label for=\"verify-code\">{code_label}</label>\n\
          <input type=\"text\" id=\"verify-code\" name=\"code\" autocomplete=\"one-time-code\" \
-         autocapitalize=\"none\" spellcheck=\"false\" required{code_attrs}>\n\
+         autocapitalize=\"characters\" spellcheck=\"false\" required{code_attrs}>\n\
          {verify_password}<div class=\"actions\"><button type=\"submit\">{verify_button}</button></div></form>",
         yours = t!("Your addresses"),
         add = t!("Add an address"),
@@ -602,7 +612,7 @@ fn recovery_page(state: &AppState, headers: &HeaderMap, answer: Option<Answer>) 
          <h2>{use_code}</h2>{reset_alert}<form method=\"post\" action=\"{path}\">{token}{reset}\n\
          <label for=\"recover-code\">{code_label}</label>\n\
          <input type=\"text\" id=\"recover-code\" name=\"code\" autocomplete=\"one-time-code\" \
-         autocapitalize=\"none\" spellcheck=\"false\" required{code_attrs}>\n\
+         autocapitalize=\"characters\" spellcheck=\"false\" required{code_attrs}>\n\
          <label for=\"recover-new\">{new_label}</label>\n\
          <input type=\"password\" id=\"recover-new\" name=\"new\" autocomplete=\"new-password\" required{new_attrs}>\n\
          <label for=\"recover-new2\">{new2_label}</label>\n\

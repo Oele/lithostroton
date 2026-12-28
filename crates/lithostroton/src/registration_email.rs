@@ -6,7 +6,9 @@ use http::{HeaderMap, StatusCode};
 
 use crate::{
     crypto,
-    email::{EmailCode, EmailVerification, MailPurpose, allow_mail, normalize_address},
+    email::{
+        EmailCode, EmailVerification, MailPurpose, allow_mail, normalize_address, typed_digest,
+    },
     form::Params,
     host::HostError,
     http_util::{Csrf, Peer, check_form},
@@ -120,7 +122,7 @@ pub(crate) fn inputs(
          required{}>\n\
          <label for=\"email-code\">{}</label>\n\
          <input type=\"text\" id=\"email-code\" name=\"email_code\" autocomplete=\"one-time-code\" \
-         autocapitalize=\"none\" spellcheck=\"false\" required{}>\n",
+         autocapitalize=\"characters\" spellcheck=\"false\" required{}>\n",
         t!("Verified email address"),
         esc(address.unwrap_or("")),
         field(error, "email", None, false),
@@ -260,10 +262,9 @@ pub(crate) async fn verified(
                 .into(),
         )
     };
-    let code = form
+    let digest = form
         .get("email_code")
-        .map(str::trim)
-        .filter(|s| s.len() == 43 && crate::login::is_ref(s))
+        .and_then(typed_digest)
         .ok_or_else(invalid)?;
     let key = key(state, csrf, &address);
     let failed = |e: StoreError| HostError::Failed(e.to_string());
@@ -273,7 +274,7 @@ pub(crate) async fn verified(
         .await
         .map_err(failed)?
         .ok_or_else(invalid)?;
-    if !crypto::ct_eq(entry.value.as_bytes(), crypto::secret_key(code).as_bytes()) {
+    if !crypto::ct_eq(entry.value.as_bytes(), digest.as_bytes()) {
         return Err(invalid());
     }
     // A concurrent resend can replace this entry between reading and consuming it.

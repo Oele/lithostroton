@@ -91,9 +91,11 @@ async fn latest_code_binds_one_new_account_to_the_requesting_browser_and_mailbox
     );
     let mut same_browser = lab.browser();
     same_browser.cookies.clone_from(&browser.cookies);
+    // typed over from the mail
+    let typed = code.replace('-', " ").to_lowercase();
     let (a, b) = tokio::join!(
         signup(&mut browser, "bob", ADDRESS, &code),
-        signup(&mut same_browser, "carol", ADDRESS, &code)
+        signup(&mut same_browser, "carol", ADDRESS, &typed)
     );
     let winner = match (a.status, b.status) {
         (StatusCode::SEE_OTHER, StatusCode::BAD_REQUEST) => "@bob:example.org",

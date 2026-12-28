@@ -38,6 +38,40 @@ pub(crate) fn random_below(n: u32) -> u32 {
     }
 }
 
+/// The letters of codes that people type over: no vowels (no words), nothing that looks like a
+/// digit (RFC 8628 section 6.1). 20 letters: 4.3 bits each.
+const CODE_LETTERS: &[u8; 20] = b"BCDFGHJKLMNPQRSTVWXZ";
+
+/// A code of `len` random letters for people to type over.
+pub(crate) fn letter_code(len: usize) -> String {
+    (0..len)
+        .map(|_| char::from(CODE_LETTERS[random_below(CODE_LETTERS.len() as u32) as usize]))
+        .collect()
+}
+
+/// A letter code as typed: upper case, without dashes, spaces or other punctuation. `None` if
+/// it cannot be one of `len` letters.
+pub(crate) fn typed_letter_code(typed: &str, len: usize) -> Option<String> {
+    let code: String = typed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    (code.len() == len && code.bytes().all(|b| CODE_LETTERS.contains(&b))).then_some(code)
+}
+
+/// A letter code for people, in groups of four: `WDJB-MJHT`.
+pub(crate) fn shown_letter_code(code: &str) -> String {
+    let mut shown = String::with_capacity(code.len() + code.len() / 4);
+    for (i, c) in code.chars().enumerate() {
+        if i > 0 && i % 4 == 0 {
+            shown.push('-');
+        }
+        shown.push(c);
+    }
+    shown
+}
+
 /// The key a secret is stored under: SHA-256 of it, base64url. The store never holds the
 /// secret itself, so reading the store does not give working codes or sessions.
 pub(crate) fn secret_key(secret: &str) -> String {

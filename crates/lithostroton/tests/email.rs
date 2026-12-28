@@ -112,6 +112,41 @@ fn html(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// The mail may be on a telephone and the form on another device.
+#[tokio::test]
+async fn an_email_code_can_be_typed_over() {
+    let lab = lab_with_email().await;
+    let mut account = signed_in(&lab).await;
+    email_action(&mut account, "send", ADDRESS, "", PASSWORD).await;
+    let code = lab.host.take_email_code(ADDRESS).unwrap().code;
+    let groups: Vec<&str> = code.split('-').collect();
+    assert_eq!(groups.len(), 4, "{code}");
+    assert!(
+        groups
+            .iter()
+            .all(|g| g.len() == 4 && g.bytes().all(|b| b.is_ascii_uppercase())),
+        "{code}"
+    );
+    // a letter less, or another one, is another code
+    let last = if code.ends_with('B') { "C" } else { "B" };
+    for wrong in [&code[..18], &format!("{}{last}", &code[..18])] {
+        let r = email_action(&mut account, "verify", ADDRESS, wrong, PASSWORD).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    }
+    let typed = format!(" {} ", code.replace('-', " ").to_lowercase());
+    let r = email_action(&mut account, "verify", ADDRESS, &typed, PASSWORD).await;
+    assert!(r.status.is_success() || r.status.is_redirection());
+
+    let mut guest = lab.browser();
+    recovery(&mut guest, &[("action", "request"), ("address", ADDRESS)]).await;
+    let code = lab.host.take_email_code(ADDRESS).unwrap().code;
+    let typed = code.replace('-', "").to_lowercase();
+    let r = recovery(&mut guest, &reset_with(&typed)).await;
+    assert!(r.status.is_success() || r.status.is_redirection());
+    let password = lab.host.check_password("alice", "replacement password");
+    assert!(password.await.unwrap().is_some());
+}
+
 #[tokio::test]
 async fn verified_mailbox_signs_in_and_recovers_the_account() {
     let lab = lab_with_email().await;
@@ -584,7 +619,7 @@ async fn recovery_codes_are_limited_per_client_address() {
     recovery(&mut guest, &[("action", "request"), ("address", ADDRESS)]).await;
     let code = lab.host.take_email_code(ADDRESS).unwrap().code;
     for _ in 0..3 {
-        let r = recovery(&mut guest, &reset_with(&"A".repeat(43))).await;
+        let r = recovery(&mut guest, &reset_with("BBBB-BBBB-BBBB-BBBB")).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
     }
     let fields = reset_with(&code);

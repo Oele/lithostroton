@@ -32,9 +32,7 @@ use crate::{
 const KIND_GRANT: &str = "device_grant";
 const KIND_USER_CODE: &str = "user_code";
 
-/// The letters of user codes: no vowels (no words), nothing that looks like a digit
-/// (RFC 8628 section 6.1). 20 letters, 8 of them: about 34.6 bits.
-const USER_CODE_ALPHABET: &[u8; 20] = b"BCDFGHJKLMNPQRSTVWXZ";
+/// The letters in a user code: about 34.6 bits.
 const USER_CODE_LEN: usize = 8;
 
 /// How long a device grant is kept after it expired, to answer `expired_token` rather than
@@ -72,31 +70,9 @@ pub(crate) struct DeviceGrant {
     pub status: GrantStatus,
 }
 
-fn new_user_code() -> String {
-    (0..USER_CODE_LEN)
-        .map(|_| {
-            USER_CODE_ALPHABET[crypto::random_below(USER_CODE_ALPHABET.len() as u32) as usize]
-                as char
-        })
-        .collect()
-}
-
-/// A user code as typed: upper case, without dashes, spaces or other punctuation. `None` if
-/// it cannot be one.
+/// A user code as typed.
 pub(crate) fn normalize_user_code(typed: &str) -> Option<String> {
-    let code: String = typed
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    (code.len() == USER_CODE_LEN && code.bytes().all(|b| USER_CODE_ALPHABET.contains(&b)))
-        .then_some(code)
-}
-
-/// A user code for people: `WDJB-MJHT`.
-fn display_user_code(code: &str) -> String {
-    let (a, b) = code.split_at(code.len() / 2);
-    format!("{a}-{b}")
+    crypto::typed_letter_code(typed, USER_CODE_LEN)
 }
 
 /// `POST device_authorization_endpoint` (RFC 8628 section 3.1)
@@ -159,7 +135,7 @@ async fn device_authorization(
     let device_code = crypto::random_secret();
     let grant_key = crypto::secret_key(&device_code);
     let user_code = loop {
-        let code = new_user_code();
+        let code = crypto::letter_code(USER_CODE_LEN);
         if state
             .store
             .insert(KIND_USER_CODE, &code, &grant_key, Some(expires))
@@ -198,7 +174,7 @@ async fn device_authorization(
     let interval = state.config.lifetimes.device_poll_interval.as_secs().max(1);
     let body = json!({
         "device_code": device_code,
-        "user_code": display_user_code(&user_code),
+        "user_code": crypto::shown_letter_code(&user_code),
         "verification_uri": state.url("link"),
         "verification_uri_complete": state.url(&format!("link?code={user_code}")),
         "expires_in": ttl.as_secs(),
@@ -465,7 +441,7 @@ pub(crate) async fn link_form(
             &csrf.token(&state, "logout"),
             &next.encode()
         ),
-        code = esc(&display_user_code(&code)),
+        code = esc(&crypto::shown_letter_code(&code)),
         card = pages::client_card(&client, None),
         replace = if existing {
             format!(
@@ -518,7 +494,7 @@ pub(crate) async fn link_submit(
     };
     // The same limit as on the code page: a signed-in user could guess codes here too. Its
     // errors are the code page's, which comes back with the code.
-    let shown = display_user_code(&code);
+    let shown = crypto::shown_letter_code(&code);
     if state.limits.user_code.check(&peer.0).is_err() {
         return code_entry_page(
             &state,
@@ -619,10 +595,10 @@ mod tests {
     #[test]
     fn user_codes() {
         for _ in 0..100 {
-            let c = new_user_code();
+            let c = crypto::letter_code(USER_CODE_LEN);
             assert_eq!(c.len(), 8);
             assert_eq!(normalize_user_code(&c).as_deref(), Some(c.as_str()));
-            let shown = display_user_code(&c);
+            let shown = crypto::shown_letter_code(&c);
             assert_eq!(
                 normalize_user_code(&shown.to_lowercase()).as_deref(),
                 Some(c.as_str())

@@ -4,10 +4,12 @@
 
 use std::{
     convert::Infallible,
+    panic::AssertUnwindSafe,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
@@ -115,10 +117,9 @@ impl Embedded {
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tick.tick().await;
-                    if let Err(e) = state.store.0.purge_expired().await {
-                        tracing::warn!(error = %e, "purging expired entries failed");
+                    if !finishes(sweep(&state)).await {
+                        tracing::error!("cleaning up panicked; it goes on at the next round");
                     }
-                    state.prune();
                 }
             }
         });
@@ -173,6 +174,27 @@ impl Embedded {
         let _ = self.sweeper.await;
         tracing::info!("Lithostroton stopped");
     }
+}
+
+/// Forgets what has expired, in memory and in the store.
+async fn sweep(state: &Inner) {
+    state.prune();
+    if let Err(e) = state.store.0.purge_expired().await {
+        tracing::warn!(error = %e, "purging expired entries failed");
+    }
+}
+
+/// Whether `work` came to its end, and not to a panic: the store is the host's, and one panic
+/// in it is not to end a task that has more to do.
+async fn finishes(work: impl Future<Output = ()>) -> bool {
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| {
+        match std::panic::catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(cx))) {
+            Ok(poll) => poll.map(|()| true),
+            Err(_) => Poll::Ready(false),
+        }
+    })
+    .await
 }
 
 /// A router that serves `routes` until they are taken away, and 503 after.

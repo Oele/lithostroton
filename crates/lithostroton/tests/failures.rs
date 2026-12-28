@@ -1,5 +1,5 @@
-//! When the store fails behind a page, the page says only that something went wrong, and the
-//! log says why. One test, so that the log subscriber is the global one and sees every event.
+//! What happens when the store fails: the page says only that something went wrong and the log
+//! says why, and what runs in the background goes on.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -8,9 +8,10 @@ mod common;
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI64, Ordering::SeqCst},
+        atomic::{AtomicI64, AtomicUsize, Ordering::SeqCst},
     },
-    time::SystemTime,
+    thread::ThreadId,
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -22,10 +23,12 @@ use lithostroton::{
     testing::{ManualClock, MemoryHost},
 };
 
-/// A store of which one call fails: the one that finds the count at zero.
+/// A store of which one call fails: the one that finds the count at zero. Its second purge
+/// panics.
 struct Failing {
     inner: Arc<MemoryStore>,
     calls_left: AtomicI64,
+    purges: AtomicUsize,
 }
 
 impl Failing {
@@ -74,14 +77,22 @@ impl Store for Failing {
         self.call()?;
         self.inner.delete(kind, key).await
     }
+    async fn purge_expired(&self) -> Result<(), StoreError> {
+        let before = self.purges.fetch_add(1, SeqCst);
+        assert_ne!(before, 1, "the second purge");
+        self.inner.purge_expired().await
+    }
 }
 
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
+/// The log of one thread: a test's runtime and what it runs are on the thread of that test.
+#[derive(Clone)]
+struct Log(Arc<Mutex<Vec<u8>>>, ThreadId);
 
 impl std::io::Write for Log {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
+        if std::thread::current().id() == self.1 {
+            self.0.lock().unwrap().extend_from_slice(buf);
+        }
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -103,6 +114,7 @@ async fn lab() -> (Lab, Arc<Failing>) {
     let failing = Arc::new(Failing {
         inner: store.clone(),
         calls_left: AtomicI64::new(-1),
+        purges: AtomicUsize::new(0),
     });
     let mut config = Config::new(ISSUER.parse().unwrap(), "example.org");
     config.clock = clock.clock();
@@ -126,7 +138,7 @@ async fn lab() -> (Lab, Arc<Failing>) {
 
 #[tokio::test]
 async fn the_log_says_why_a_page_could_not_be_made() {
-    let log = Log::default();
+    let log = Log(Arc::default(), std::thread::current().id());
     let writer = log.clone();
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::WARN)
@@ -174,4 +186,11 @@ async fn the_log_says_why_a_page_could_not_be_made() {
         }
         assert!(failed > 0, "{page} does not ask the store");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_store_that_panics_does_not_end_the_cleaning_up() {
+    let (_lab, store) = lab().await;
+    tokio::time::sleep(Duration::from_secs(1000)).await;
+    assert_eq!(store.purges.load(SeqCst), 4);
 }

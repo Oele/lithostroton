@@ -514,7 +514,18 @@ pub(super) const TEXTS: &[(&str, &str)] = &[
         "Too many accounts were created from your address. Try again later.",
         "Er zijn vanaf jouw adres te veel accounts aangemaakt. Probeer het later opnieuw.",
     ),
-    ("That username is taken.", "Die gebruikersnaam is al bezet."),
+    (
+        "The username {name} is taken. Choose another one.",
+        "De gebruikersnaam {name} is al bezet. Kies een andere.",
+    ),
+    (
+        "This is a page of {server}, the server that your account is on. When you are done, you go back to {app}.",
+        "Dit is een pagina van {server}, de server van je account. Als je klaar bent, ga je terug naar {app}.",
+    ),
+    (
+        "This is a page of {server}, the server that your account will be on. When you are done, you go back to {app}.",
+        "Dit is een pagina van {server}, de server waarop je account komt. Als je klaar bent, ga je terug naar {app}.",
+    ),
     (
         "Complete the registration check again.",
         "Doe de controle opnieuw.",

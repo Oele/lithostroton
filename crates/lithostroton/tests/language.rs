@@ -7,6 +7,7 @@ mod common;
 
 use common::*;
 use http::StatusCode;
+use serde_json::{Value, json};
 
 const DUTCH: &str = "nl-NL,nl;q=0.9,en-US;q=0.8,en;q=0.7";
 
@@ -182,5 +183,109 @@ async fn a_new_account_is_said_to_exist_before_the_app_is_allowed() {
             .contains("Je account <strong class=\"uri\">@bram:example.org</strong> is gemaakt."),
         "{}",
         page.body
+    );
+}
+
+#[tokio::test]
+async fn the_pages_before_the_consent_page_say_whose_they_are_and_where_they_lead() {
+    let lab = Lab::with(|c| c.registration = true).await;
+    let native = |name: Value, redirect: &str| {
+        let mut meta = web_client();
+        meta["application_type"] = json!("native");
+        meta["redirect_uris"] = json!([redirect]);
+        meta["client_name"] = name;
+        meta
+    };
+    for (meta, redirect, app) in [
+        (
+            web_client(),
+            WEB_REDIRECT,
+            "<strong><bdi>Test Client</bdi></strong> (<span class=\"uri\">app.example.com</span>)",
+        ),
+        // the website of an app on the user's own device is only what it says itself
+        (
+            native(json!("<b>Bank</b>"), "http://127.0.0.1/cb"),
+            "http://127.0.0.1:5000/cb",
+            "<strong><bdi>&lt;b&gt;Bank&lt;/b&gt;</bdi></strong> \
+             (<span class=\"uri\">an app on this device</span>)",
+        ),
+        // its own scheme belongs to its website
+        (
+            native(Value::Null, "com.example:/cb"),
+            "com.example:/cb",
+            "<span class=\"uri\">example.com</span>",
+        ),
+    ] {
+        let client_id = lab.register(meta).await;
+        let params =
+            AuthParams::new(&client_id, "DEV1", &Pkce::new()).set("redirect_uri", redirect);
+        let back = format!("When you are done, you go back to {app}.</p>");
+        let mut b = lab.browser();
+        let login = b_location(&mut b, &params).await;
+        let login = b.get(&login).await;
+        assert!(
+            login.body.contains(&format!(
+                "This is a page of example.org, the server that your account is on. {back}"
+            )),
+            "{}",
+            login.body
+        );
+        let register = b_location(&mut b, &params.clone().set("prompt", "create")).await;
+        let register = b.get(&register).await;
+        assert!(
+            register.body.contains(&format!(
+                "This is a page of example.org, the server that your account will be on. {back}"
+            )),
+            "{}",
+            register.body
+        );
+        // and still after an error
+        let r = b
+            .submit(
+                &login,
+                "login",
+                "username",
+                &[("username", "alice"), ("password", "no")],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert!(r.body.contains(&back), "{}", r.body);
+    }
+    // the account pages have no app to go back to
+    for page in ["login", "register"] {
+        let r = lab.browser().get(page).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert!(!r.body.contains("go back to"), "{}", r.body);
+    }
+}
+
+/// Where an authorization request sends the browser.
+async fn b_location(b: &mut Browser<'_>, params: &AuthParams) -> String {
+    b.get(&params.url()).await.location()
+}
+
+#[tokio::test]
+async fn a_taken_username_is_named() {
+    let lab = Lab::with(|c| c.registration = true).await;
+    let mut b = dutch(&lab);
+    let form = b.get("register").await;
+    let r = b
+        .submit(
+            &form,
+            "register",
+            "username",
+            &[
+                ("username", "@Alice:example.org"),
+                ("password", PASSWORD),
+                ("password2", PASSWORD),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(
+        r.body
+            .contains("De gebruikersnaam alice is al bezet. Kies een andere."),
+        "{}",
+        r.body
     );
 }

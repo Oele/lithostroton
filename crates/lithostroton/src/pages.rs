@@ -342,6 +342,23 @@ pub(crate) fn client_card(client: &Client, redirect_uri: Option<&str>) -> String
     )
 }
 
+/// A client in a sentence: the name it gives itself, apart from what is known of where the user
+/// goes back to. An app's own scheme belongs to its website, so that is what is shown for it.
+pub(crate) fn client_in_text(client: &Client, redirect_uri: &str) -> String {
+    let web = url::Url::parse(redirect_uri).is_ok_and(|u| matches!(u.scheme(), "https" | "http"));
+    let place = if web {
+        redirect_target(redirect_uri)
+    } else {
+        client.metadata.shown_website()
+    };
+    let place = format!("<span class=\"uri\">{}</span>", esc(&place));
+    match client.metadata.shown_name() {
+        // isolated, so that a name written from right to left does not reorder what follows
+        Some(name) => format!("<strong><bdi>{}</bdi></strong> ({place})", esc(&name)),
+        None => place,
+    }
+}
+
 /// Where a redirect URI leads, for people: the host of an http(s) URI, the scheme of an app's.
 fn redirect_target(uri: &str) -> String {
     match url::Url::parse(uri) {

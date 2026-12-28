@@ -186,6 +186,22 @@ async fn the_log_says_why_a_page_could_not_be_made() {
         }
         assert!(failed > 0, "{page} does not ask the store");
     }
+
+    // the sign-in page works without the name of the app that asks for it
+    let mut browser = lab.browser();
+    let login = browser.get(&authorize).await.location();
+    let named = browser.get(&login).await;
+    assert!(named.body.contains("Test Client"), "{}", named.body);
+    log.take();
+    for call in 0..2 {
+        store.calls_left.store(call, SeqCst);
+        let r = browser.get(&login).await;
+        store.calls_left.store(-1, SeqCst);
+        assert_eq!(r.status, StatusCode::OK, "{call}");
+        assert!(!r.body.contains("Test Client"), "{}", r.body);
+        let said = log.take();
+        assert_eq!(said.matches("the disk is full").count(), 1, "{said}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

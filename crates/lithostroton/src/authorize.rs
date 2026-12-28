@@ -339,6 +339,27 @@ pub(crate) async fn requires_login(
         .map(|r| r.value.require_login))
 }
 
+/// The app that the user goes back to after the pages of `next`, for in a sentence: none
+/// without a live authorization request. Those pages work without it, so a store that fails is
+/// only logged.
+pub(crate) async fn app_of(state: &AppState, next: &Next) -> Option<String> {
+    let id = next.authorization_request()?;
+    let found = async {
+        let Some(request) = state.store.get::<AuthRequest>(KIND_REQUEST, id).await? else {
+            return Ok(None);
+        };
+        let client = client::find(state, &request.value.client_id).await?;
+        Ok::<_, crate::error::OAuthError>(client.map(|c| (c, request.value.redirect_uri)))
+    };
+    match found.await {
+        Ok(found) => found.map(|(client, uri)| pages::client_in_text(&client, &uri)),
+        Err(e) => {
+            tracing::warn!(error = ?e, "a sign-in page does not say which app asks for it");
+            None
+        }
+    }
+}
+
 /// The consent page of an authorization request (`GET /consent?req=`).
 pub(crate) async fn consent_form(
     State(state): State<AppState>,

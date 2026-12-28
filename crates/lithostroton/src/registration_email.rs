@@ -202,13 +202,13 @@ pub(crate) async fn send(
     if let Some(r) = crate::captcha::gate(&state, &headers, &next).await {
         return r;
     }
-    let refuse = |message: &str, status: StatusCode| {
+    let refuse = async |message: &str, status: StatusCode| {
         let csrf = Csrf::of(&state, &headers);
-        register_mail_refused(&state, &csrf, &next, form.get("email"), message, status)
+        register_mail_refused(&state, &csrf, &next, form.get("email"), message, status).await
     };
     let address = match eligible_address(&state, &form) {
         Ok(address) => address,
-        Err(HostError::Refused(reason)) => return refuse(&reason, StatusCode::BAD_REQUEST),
+        Err(HostError::Refused(reason)) => return refuse(&reason, StatusCode::BAD_REQUEST).await,
         Err(e) => return unavailable(&state, e),
     };
     if !allow_mail(&state, &peer, &address, MailPurpose::Registration) {
@@ -218,7 +218,8 @@ pub(crate) async fn send(
              another."
             ),
             StatusCode::TOO_MANY_REQUESTS,
-        );
+        )
+        .await;
     }
     let code = EmailCode::new(&state, "register");
     // A solved check sends only a few codes, and lives as long as the last of them.
@@ -236,7 +237,7 @@ pub(crate) async fn send(
         return unavailable(&state, e);
     }
     // the next step, filled in: no address in a URL, and none to type again
-    register_after_code(&state, &csrf, &next, &address)
+    register_after_code(&state, &csrf, &next, &address).await
 }
 
 /// Consume a proof only after the other registration fields have passed validation.

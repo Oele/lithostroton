@@ -224,16 +224,20 @@ pub(super) const TEXTS: &[(&str, &str)] = &[
         "De app wil je terugsturen naar een adres dat niet is geregistreerd.",
     ),
     (
-        "Your account <strong class=\"uri\">{user}</strong> has been created. The last step is signing in to the app; you can also do that later.",
-        "Je account <strong class=\"uri\">{user}</strong> is gemaakt. De laatste stap is aanmelden bij de app; dat kan ook later.",
+        "Your account <strong class=\"uri\">{user}</strong> has been created.",
+        "Je account <strong class=\"uri\">{user}</strong> is gemaakt.",
     ),
     (
         "The app can then read and send your messages, and do everything else your account can do on {server}, until you sign out of it.",
         "De app kan dan je berichten lezen en versturen, en alles doen wat je account op {server} kan, tot je je in de app afmeldt.",
     ),
     (
-        "Do this only if you just started signing in to this app yourself. If someone sent you a link to this page, cancel.",
-        "Doe dit alleen als je je net zelf bij deze app wilde aanmelden. Heeft iemand je een link naar deze pagina gestuurd? Annuleer dan.",
+        "Go on if you came here from this app. If you did not, choose Cancel: your account stays.",
+        "Ga verder als je vanuit deze app hier kwam. Zo niet, kies dan Annuleren: je account blijft bestaan.",
+    ),
+    (
+        "Go on if you came here from this app. If a link in a message brought you straight to this page, choose Cancel.",
+        "Ga verder als je vanuit deze app hier kwam. Bracht een link in een bericht je rechtstreeks naar deze pagina, kies dan Annuleren.",
     ),
     ("Cancel", "Annuleren"),
     (
@@ -247,6 +251,10 @@ pub(super) const TEXTS: &[(&str, &str)] = &[
     ("Allow administrator access", "Beheerderstoegang toestaan"),
     ("Sign in", "Aanmelden"),
     ("Sign in to this app?", "Aanmelden bij deze app?"),
+    (
+        "One more step: sign in to the app",
+        "Nog één stap: aanmelden bij de app",
+    ),
     (
         "This sign-in request has expired",
         "Dit verzoek om aan te melden is verlopen",
@@ -618,8 +626,8 @@ pub(super) const TEXTS: &[(&str, &str)] = &[
     ("Privacy policy", "Privacybeleid"),
     ("The app's documents", "Documenten van de app"),
     (
-        "The name and website are what the app says about itself. {server} has not verified them.",
-        "De naam en website geeft de app zelf op. {server} heeft ze niet gecontroleerd.",
+        "The name and website are what the app says about itself. Check that this is the app you want to use.",
+        "De naam en website geeft de app zelf op. Kijk of dit de app is die je wilt gebruiken.",
     ),
     ("an app on this device", "een app op dit apparaat"),
     ("the app {scheme}:", "de app {scheme}:"),

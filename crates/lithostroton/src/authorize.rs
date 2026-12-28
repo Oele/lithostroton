@@ -374,6 +374,9 @@ pub(crate) async fn consent_form(
         Err(e) => return unavailable(&state, e),
     };
     let csrf = Csrf::of(&state, &headers);
+    // the first page after the registration form: these people wanted an account, have never
+    // seen a page like this, and have no other sessions
+    let new_account = current.session.registered_for(&id);
     let admin = request
         .scope
         .iter()
@@ -401,15 +404,14 @@ pub(crate) async fn consent_form(
          <button type=\"submit\">{button}</button></form>\n\
          <form method=\"post\" action=\"{action}\">{csrf}{req}{deny}\
          <button type=\"submit\" class=\"secondary\">{cancel}</button></form>\n</div>\n\
-         <p class=\"note\">{listed}</p>\n",
-        // the first page after the registration form says that the account is there; else who is
-        // signed in, who may be another user of this browser
-        who = if current.session.registered_for(&id) {
+         {listed}",
+        // a new account is said to be there; else who is signed in, who may be another user of
+        // this browser
+        who = if new_account {
             format!(
                 "<p role=\"status\">{}</p>\n",
                 t!(
-                    "Your account <strong class=\"uri\">{user}</strong> has been created. The \
-                     last step is signing in to the app; you can also do that later.",
+                    "Your account <strong class=\"uri\">{user}</strong> has been created.",
                     user = esc(&current.user.user_id)
                 )
             )
@@ -421,22 +423,38 @@ pub(crate) async fn consent_form(
                 &next.encode(),
             )
         },
-        card = pages::client_card(&state, &client, Some(&request.redirect_uri)),
+        card = pages::client_card(&client, Some(&request.redirect_uri)),
         can = t!(
             "The app can then read and send your messages, and do everything else your account \
              can do on {server}, until you sign out of it.",
             server = esc(&state.config.server_name)
         ),
-        only = t!(
-            "Do this only if you just started signing in to this app yourself. If someone sent \
-             you a link to this page, cancel."
-        ),
+        // What to do comes first and the way out second. "This page" is not the app's address,
+        // which many people do get from someone else.
+        only = if new_account {
+            t!(
+                "Go on if you came here from this app. If you did not, choose Cancel: your \
+                 account stays."
+            )
+        } else {
+            t!(
+                "Go on if you came here from this app. If a link in a message brought you \
+                 straight to this page, choose Cancel."
+            )
+        },
         cancel = t!("Cancel"),
-        listed = t!(
-            "The list of your sessions will show it with the device ID <span \
-             class=\"uri\">{device}</span>.",
-            device = esc(&request.device_id)
-        ),
+        listed = if new_account {
+            String::new()
+        } else {
+            format!(
+                "<p class=\"note\">{}</p>\n",
+                t!(
+                    "The list of your sessions will show it with the device ID <span \
+                     class=\"uri\">{device}</span>.",
+                    device = esc(&request.device_id)
+                )
+            )
+        },
         replace = if existing {
             format!(
                 "<p class=\"alert\">{}</p>\n",
@@ -469,7 +487,12 @@ pub(crate) async fn consent_form(
         allow = hidden("action", "allow"),
         deny = hidden("action", "deny"),
     );
-    let mut page = Page::new(t!("Sign in to this app?"), body).cookie(csrf.set);
+    let title = if new_account {
+        t!("One more step: sign in to the app")
+    } else {
+        t!("Sign in to this app?")
+    };
+    let mut page = Page::new(title, body).cookie(csrf.set);
     page.forms_redirect_out = true;
     page.render(&state)
 }

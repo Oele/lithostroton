@@ -466,7 +466,7 @@ pub(crate) async fn link_form(
             &next.encode()
         ),
         code = esc(&display_user_code(&code)),
-        card = pages::client_card(&state, &client, None),
+        card = pages::client_card(&client, None),
         replace = if existing {
             format!(
                 "<p class=\"alert\">{}</p>\n",

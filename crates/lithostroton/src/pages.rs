@@ -289,8 +289,9 @@ pub(crate) fn field(error: Option<FormError>, id: &str, help: Option<&str>, focu
     attrs
 }
 
-/// What the user is told about a client: what it says of itself, marked as unverified.
-pub(crate) fn client_card(state: &AppState, client: &Client, redirect_uri: Option<&str>) -> String {
+/// What the user is told about a client: what it says of itself, marked as such, with what the
+/// user can do about it.
+pub(crate) fn client_card(client: &Client, redirect_uri: Option<&str>) -> String {
     let m = &client.metadata;
     let name = m
         .shown_name()
@@ -335,9 +336,8 @@ pub(crate) fn client_card(state: &AppState, client: &Client, redirect_uri: Optio
          <p class=\"note\">{note}</p>\n</section>\n",
         name = esc(&name),
         note = t!(
-            "The name and website are what the app says about itself. {server} has not \
-             verified them.",
-            server = esc(&state.config.server_name)
+            "The name and website are what the app says about itself. Check that this is the \
+             app you want to use."
         ),
     )
 }

@@ -139,8 +139,18 @@ async fn a_new_account_is_said_to_exist_before_the_app_is_allowed() {
     let first = AuthParams::new(&client_id, "DEV1", &pkce);
     let page = register_for(&mut b, &first, "anna").await;
     assert!(page.body.contains(&created("anna")), "{}", page.body);
-    assert!(page.body.contains("<h1>Sign in to this app?</h1>"));
+    assert!(
+        page.body
+            .contains("<h1>One more step: sign in to the app</h1>")
+    );
     assert!(!page.body.contains("Not you?"), "{}", page.body);
+    // the way out is still there, and what it costs; the device ID says nothing to someone
+    // without other sessions
+    assert!(
+        page.body
+            .contains("If you did not, choose Cancel: your account stays.")
+    );
+    assert!(!page.body.contains("DEV1"), "{}", page.body);
     // the user turns the app down: the account stays, and signs in as any other
     let r = b.answer_consent(&page, "deny").await;
     assert_eq!(callback_params(&r.location())["error"], "access_denied");
@@ -152,7 +162,9 @@ async fn a_new_account_is_said_to_exist_before_the_app_is_allowed() {
         page.body
             .contains("Signed in as <strong class=\"uri\">@anna:example.org")
     );
+    assert!(page.body.contains("<h1>Sign in to this app?</h1>"));
     assert!(page.body.contains("Not you? Sign out"));
+    assert!(page.body.contains("DEV2"));
     assert!(!page.body.contains("has been created"), "{}", page.body);
     let r = b.answer_consent(&page, "allow").await;
     assert!(callback_params(&r.location()).contains_key("code"));

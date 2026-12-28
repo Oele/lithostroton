@@ -332,7 +332,11 @@ async fn consent_page_shows_the_client_as_unverified_and_the_device() {
         .await;
     assert!(page.body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert!(!page.body.contains("<script>"));
-    assert!(page.body.contains("has not verified them"));
+    assert!(
+        page.body
+            .contains("what the app says about itself. Check that")
+    );
+    assert!(page.body.contains("If a link in a message brought you"));
     assert!(page.body.contains("<span class=\"uri\">example.com</span>"));
     assert!(page.body.contains("app.example.com"));
     assert!(page.body.contains("DEVICEXYZ"));

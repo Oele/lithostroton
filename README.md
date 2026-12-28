@@ -31,7 +31,7 @@ has been tested with.
 - Scopes `urn:matrix:client:api:*` and `urn:matrix:client:device:<device_id>`, and their
   unstable MSC2967 forms.
 - Sign-in, registration and consent pages in plain, accessible HTML without scripts. The
-  client's name and website are shown as unverified.
+  client's name and website are shown as what the client says about itself.
 - Those pages and the account pages in English and Dutch, by the browser's `Accept-Language`.
   The texts are in the code in English, with a table for each translation
   (`crates/lithostroton/src/lang/`); a test finds what a table lacks. A host can give its own

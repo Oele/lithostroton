@@ -63,7 +63,7 @@ gives the version of their credentials, which it changes with the password: a br
 signed in to these pages for as long as that version stays the same. It is signed out as well
 when a device of the account is: people sign out of their app, not of these pages. And it lets
 another app or device in without asking for the password only while an app that it let in before
-is still signed in.
+is still signed in; without such an app it is signed out after an hour.
 
 Lithostroton's own state (registered clients, sign-ins in progress, browser sessions) goes in a
 `Store`: a small key-value interface a homeserver keeps in one table of its database, or

@@ -5,6 +5,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::*;
 use http::StatusCode;
 use lithostroton::{Host, NewSession, Store};
@@ -271,4 +273,78 @@ async fn sessions_that_an_older_version_stored_are_over() {
     assert!(kept.await.unwrap());
     assert!(!signed_in(&mut b).await);
     assert_eq!(lab.store.count("browser_session"), 0);
+}
+
+#[tokio::test]
+async fn an_app_that_replaces_its_dehydrated_device_signs_no_browser_out() {
+    let lab = Lab::new().await;
+    let client = lab.register_web().await;
+    let mut b = lab.browser();
+    b.sign_app_in(&client, "LAPTOP").await;
+    for id in ["RESERVE1", "RESERVE2"] {
+        lab.host.set_dehydrated_device(&lab.alice, id);
+        assert_eq!(lab.host.device_ids(&lab.alice), ["LAPTOP", id]);
+        assert!(signed_in(&mut b).await);
+        assert!(may_allow(&lab, &mut b, &client).await);
+    }
+
+    // the pages say what it is, and can remove it
+    let page = b.get("account/sessions").await;
+    assert_eq!(page.body.matches("Reserve device").count(), 1);
+    assert_eq!(page.body.matches("This is not a session.").count(), 1);
+    assert!(!page.body.contains("Dehydrated"), "{}", page.body);
+    let page = b.get("account/sign-out?device_id=RESERVE2").await;
+    assert!(page.body.contains("<h1>Remove the reserve device?</h1>"));
+    let fields = form_values(&page.body, "account/sign-out", "device_id");
+    let fields: Vec<_> = fields.iter().map(|(n, v)| (&**n, &**v)).collect();
+    b.post("account/sign-out", &fields).await;
+    assert_eq!(lab.host.device_ids(&lab.alice), ["LAPTOP"]);
+    assert!(signed_in(&mut b).await);
+
+    // it goes with all sessions, but is not counted as one
+    lab.host.set_dehydrated_device(&lab.alice, "RESERVE3");
+    let page = b.get("account/password").await;
+    let csrf = form_values(&page.body, "account/password", "new2")
+        .into_iter()
+        .find(|(n, _)| n == "csrf")
+        .unwrap()
+        .1;
+    let fields = [
+        ("csrf", &*csrf),
+        ("current", PASSWORD),
+        ("new", "password 1"),
+        ("new2", "password 1"),
+        ("sign_out", "1"),
+    ];
+    let r = b.post("account/password", &fields).await;
+    assert!(r.body.contains("Your one session is signed out."));
+    assert!(lab.host.device_ids(&lab.alice).is_empty());
+}
+
+#[tokio::test]
+async fn a_browser_without_an_app_is_signed_in_for_an_hour() {
+    const HOUR: Duration = Duration::from_secs(3600);
+    const SECOND: Duration = Duration::from_secs(1);
+    let lab = Lab::new().await;
+    let client = lab.register_web().await;
+    let mut b = lab.browser();
+    b.login("login", "alice", PASSWORD).await;
+    lab.clock.advance(HOUR - SECOND);
+    // what is written to the session meanwhile makes it no longer
+    password_login(&lab, "PHONE").await;
+    assert!(signed_in(&mut b).await);
+    lab.clock.advance(SECOND);
+    assert!(!signed_in(&mut b).await);
+
+    // with an app it lasts, until the user signs that out on the pages
+    b.sign_app_in(&client, "LAPTOP").await;
+    lab.clock.advance(HOUR);
+    assert!(signed_in(&mut b).await);
+    let page = b.get("account/sign-out?device_id=LAPTOP").await;
+    let fields = form_values(&page.body, "account/sign-out", "device_id");
+    let fields: Vec<_> = fields.iter().map(|(n, v)| (&**n, &**v)).collect();
+    let r = b.post("account/sign-out", &fields).await;
+    assert!(r.location().ends_with("/account/sessions"), "{}", r.body);
+    assert_eq!(lab.host.device_ids(&lab.alice), ["PHONE"]);
+    assert!(!signed_in(&mut b).await);
 }

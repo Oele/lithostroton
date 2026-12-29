@@ -4,11 +4,12 @@
 //! People sign out of their app, not of these pages, and then take the browser to be signed
 //! out too. So a browser session ends when a device of the account that it knew of is gone,
 //! however that device signed in or out ([`current`]). And it lets another app in without a
-//! new sign-in only beside an app it let in before ([`BrowserSession::may_allow`]).
+//! new sign-in only beside an app it let in before ([`BrowserSession::may_allow`]). Without one
+//! it lasts an hour.
 
 use std::{
     collections::HashSet,
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use http::{HeaderMap, HeaderValue};
@@ -181,22 +182,37 @@ fn all_in(ids: &[String], all: &[String]) -> bool {
     ids.iter().all(|id| all.contains(id))
 }
 
+/// The user's devices, without the dehydrated one: apps replace that one by themselves.
 async fn device_ids(state: &AppState, user_id: &str) -> Result<Vec<String>, OAuthError> {
     let devices = state.host.devices(user_id).await?;
-    Ok(devices.into_iter().map(|d| d.device_id).collect())
+    Ok(devices
+        .into_iter()
+        .filter(|d| !d.dehydrated)
+        .map(|d| d.device_id)
+        .collect())
 }
 
-/// Writes a changed session over `old`, to end when it would have; false if it is no longer
-/// `old`.
+/// When a session ends by itself, counted from the sign-in.
+fn ends(state: &AppState, session: &BrowserSession) -> SystemTime {
+    let lifetimes = &state.config.lifetimes;
+    let lifetime = if session.has_app() {
+        lifetimes.browser_session
+    } else {
+        lifetimes
+            .browser_session_without_app
+            .min(lifetimes.browser_session)
+    };
+    UNIX_EPOCH + Duration::from_secs(session.authenticated_at) + lifetime
+}
+
+/// Writes a changed session over `old`; false if it is no longer `old`.
 async fn replace(
     state: &AppState,
     key: &str,
     old: &[u8],
     session: &BrowserSession,
 ) -> Result<bool, OAuthError> {
-    let ends = UNIX_EPOCH
-        + Duration::from_secs(session.authenticated_at)
-        + state.config.lifetimes.browser_session;
+    let ends = ends(state, session);
     Ok(state
         .store
         .replace(KIND, key, old, session, Some(ends))
@@ -346,20 +362,17 @@ async fn new(
 }
 
 async fn save(state: &AppState, session: &BrowserSession) -> Result<HeaderValue, OAuthError> {
-    let ttl = state.config.lifetimes.browser_session;
+    let ends = ends(state, session);
+    // the cookie is kept as long as the session can last: an app signs in without this browser
+    let max_age = state.config.lifetimes.browser_session.as_secs();
     loop {
         let id = crypto::random_secret();
         if state
             .store
-            .insert(
-                KIND,
-                &crypto::secret_key(&id),
-                session,
-                Some(state.now() + ttl),
-            )
+            .insert(KIND, &crypto::secret_key(&id), session, Some(ends))
             .await?
         {
-            return Ok(set_cookie(state, SESSION_COOKIE, &id, Some(ttl.as_secs())));
+            return Ok(set_cookie(state, SESSION_COOKIE, &id, Some(max_age)));
         }
     }
 }

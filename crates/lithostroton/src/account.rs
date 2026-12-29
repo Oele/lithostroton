@@ -319,10 +319,22 @@ async fn client_name(state: &AppState, client_id: Option<&str>) -> Option<String
 }
 
 fn session_name(d: &Device) -> String {
+    if d.dehydrated {
+        // its own name is an app's word for it
+        return t!("Reserve device").to_owned();
+    }
     d.display_name
         .clone()
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| t!("A session without a name").to_owned())
+}
+
+fn sign_out_label(d: &Device) -> &'static str {
+    if d.dehydrated {
+        t!("Remove this device")
+    } else {
+        t!("Sign out this session")
+    }
 }
 
 async fn session_details(state: &AppState, d: &Device) -> String {
@@ -353,7 +365,19 @@ async fn session_details(state: &AppState, d: &Device) -> String {
             esc(ip)
         ));
     }
-    format!("<dl>\n{rows}</dl>\n")
+    let what = if d.dehydrated {
+        format!(
+            "<p>{}</p>\n",
+            t!(
+                "This is not a session. An app of yours keeps this device on the server, so that \
+                 you can read messages that arrive while you are signed out everywhere. The app \
+                 replaces it by itself."
+            )
+        )
+    } else {
+        String::new()
+    };
+    format!("{what}<dl>\n{rows}</dl>\n")
 }
 
 /// `GET /account/sessions`
@@ -372,7 +396,7 @@ pub(crate) async fn sessions(State(state): State<AppState>, headers: HeaderMap) 
         list.push_str(&format!(
             "<li class=\"card\"><h2>{name}</h2>\n{details}\
              <p><a href=\"{signout}\">{sign_out}</a></p></li>\n",
-            sign_out = t!("Sign out this session"),
+            sign_out = sign_out_label(d),
             name = esc(&session_name(d)),
             details = session_details(&state, d).await,
             signout = esc(&account_path(
@@ -453,7 +477,7 @@ pub(crate) async fn session_view(
     let body = format!(
         "<div class=\"card\"><h2>{name}</h2>\n{details}</div>\n\
          <p><a href=\"{signout}\">{sign_out}</a></p>\n",
-        sign_out = t!("Sign out this session"),
+        sign_out = sign_out_label(&device),
         name = esc(&session_name(&device)),
         details = session_details(&state, &device).await,
         signout = esc(&account_path(
@@ -483,17 +507,30 @@ pub(crate) async fn sign_out_form(
         Ok(None) => return no_such_session(&state, &csrf, &current),
         Err(e) => return unavailable(&state, e),
     };
+    let (title, consequence) = if device.dehydrated {
+        (
+            t!("Remove the reserve device?"),
+            t!(
+                "You may then be unable to read messages that arrive while you are signed out \
+                 everywhere, until an app makes a new one."
+            ),
+        )
+    } else {
+        (
+            t!("Sign out a session?"),
+            t!(
+                "Signing out ends this session: the device will need to sign in again, and it \
+                 can no longer read new encrypted messages until it does."
+            ),
+        )
+    };
     let body = format!(
         "<div class=\"card\"><h2>{name}</h2>\n{details}</div>\n\
          <p>{consequence}</p>\n\
          <div class=\"actions\"><form method=\"post\" action=\"{action}\">{csrf}{device}\
          <button type=\"submit\" class=\"danger\">{sign_out}</button></form>\n\
          <a href=\"{back}\">{keep}</a></div>\n",
-        consequence = t!(
-            "Signing out ends this session: the device will need to sign in again, and it can \
-             no longer read new encrypted messages until it does."
-        ),
-        sign_out = t!("Sign out this session"),
+        sign_out = sign_out_label(&device),
         keep = t!("Keep it"),
         name = esc(&session_name(&device)),
         details = session_details(&state, &device).await,
@@ -502,7 +539,7 @@ pub(crate) async fn sign_out_form(
         device = hidden("device_id", &device.device_id),
         back = esc(&account_path(&state, AccountPage::Sessions)),
     );
-    page(&state, &csrf, &current, t!("Sign out a session?"), body).render(&state)
+    page(&state, &csrf, &current, title, body).render(&state)
 }
 
 /// `POST /account/sign-out`
@@ -735,7 +772,9 @@ async fn sign_out_everything(state: &AppState, user_id: &str) -> String {
         }
     };
     let mut failed = 0;
+    let mut sessions = 0;
     for d in &devices {
+        sessions += usize::from(!d.dehydrated);
         if let Err(e) = state.host.end_session(user_id, &d.device_id).await {
             tracing::error!(error = %e, device_id = %d.device_id, "signing out a session failed");
             failed += 1;
@@ -747,8 +786,8 @@ async fn sign_out_everything(state: &AppState, user_id: &str) -> String {
         failed,
         "sessions signed out after a password change"
     );
-    match (devices.len() - failed, failed) {
-        (_, 0) if devices.is_empty() => format!("<p>{}</p>\n", t!("No sessions were signed in.")),
+    match (sessions, failed) {
+        (0, 0) => format!("<p>{}</p>\n", t!("No sessions were signed in.")),
         (1, 0) => format!("<p>{}</p>\n", t!("Your one session is signed out.")),
         (n, 0) => format!(
             "<p>{}</p>\n",

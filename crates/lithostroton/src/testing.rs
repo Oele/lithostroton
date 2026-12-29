@@ -84,6 +84,7 @@ struct DeviceRec {
     display_name: Option<String>,
     client_id: Option<String>,
     scope: Option<String>,
+    dehydrated: bool,
 }
 
 struct AccessRec {
@@ -285,6 +286,20 @@ impl MemoryHost {
         ids
     }
 
+    /// Gives the user a dehydrated device instead of the one they had, as an app does.
+    pub fn set_dehydrated_device(&self, user_id: &str, device_id: &str) {
+        let mut s = self.lock();
+        s.devices.retain(|(u, _), d| u != user_id || !d.dehydrated);
+        let device = DeviceRec {
+            display_name: Some("Dehydrated device".to_owned()),
+            client_id: None,
+            scope: None,
+            dehydrated: true,
+        };
+        s.devices
+            .insert((user_id.to_owned(), device_id.to_owned()), device);
+    }
+
     /// The display name of a device.
     pub fn device_display_name(&self, user_id: &str, device_id: &str) -> Option<String> {
         self.lock()
@@ -333,6 +348,7 @@ impl MemoryHost {
                 display_name,
                 client_id: Some(new.client_id),
                 scope: Some(new.scope),
+                dehydrated: false,
             },
         );
         Ok(self.issue(&mut s, &new.user_id, &new.device_id, None))
@@ -484,6 +500,7 @@ impl Host for MemoryHost {
                 last_seen: None,
                 last_seen_ip: None,
                 client_id: rec.client_id.clone(),
+                dehydrated: rec.dehydrated,
             })
             .collect();
         devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));

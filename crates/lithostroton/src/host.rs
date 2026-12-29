@@ -116,6 +116,10 @@ pub struct Device {
     pub last_seen_ip: Option<String>,
     /// The OAuth client of the device's session, if it came from Lithostroton.
     pub client_id: Option<String>,
+    /// A dehydrated device (MSC3814): no session, but one that an app keeps on the server to
+    /// receive room keys while the user is signed out everywhere. The app replaces it by
+    /// another every now and then, which signs no browser out.
+    pub dehydrated: bool,
 }
 
 /// What [`Host::localpart_available`] says of a localpart.
@@ -267,6 +271,7 @@ pub trait Host: Send + Sync + 'static {
     /// The user's devices: all of them, however they signed in. Asked for a signed-in browser
     /// before each use of its session, which ends when a device that was there before is not any
     /// more: who signs out of an app takes the browser beside it to be signed out as well.
+    /// [`Device::dehydrated`] ones do not count for that.
     async fn devices(&self, user_id: &str) -> Result<Vec<Device>, HostError>;
 
     /// Sets or removes the user's display name.

@@ -268,6 +268,12 @@ fn parse_https(uri: &str, field: &str, lab: bool) -> Result<url::Url, String> {
     if uri.len() > MAX_URI {
         return Err(format!("{field} is too long"));
     }
+    // the parser drops line breaks and escapes the rest, but the text is kept as it came
+    if uri.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "{field} must not have spaces or control characters"
+        ));
+    }
     if uri.contains('#') {
         return Err(format!("{field} must not have a fragment"));
     }
@@ -720,9 +726,10 @@ async fn registration(state: &AppState, body: &[u8]) -> Result<Client, OAuthErro
         state.issuer.loopback,
     )?;
     let client = register(state, metadata).await?;
+    // the client's own words as strings, not with `%`: the log quotes and escapes a string
     tracing::info!(
         client_id = %client.client_id,
-        client_uri = %client.metadata.client_uri,
+        client_uri = client.metadata.client_uri,
         client_name = client.metadata.client_name.as_deref().unwrap_or(""),
         "client registered"
     );
@@ -939,6 +946,27 @@ mod tests {
         assert!(with("client_uri", json!("https://u@example.com/")).is_err());
         assert!(with("logo_uri", json!("https://cdn.other.org/logo.png")).is_err());
         assert!(with("policy_uri", json!("http://example.com/p")).is_err());
+        // the parser takes these, and would leave the text as it came
+        for bad in [
+            "\n",
+            "\r",
+            "\t",
+            " ",
+            "\u{1b}[2m",
+            "\u{7f}",
+            "\u{85}",
+            "\u{2028}",
+        ] {
+            for field in ["client_uri", "logo_uri", "tos_uri", "policy_uri"] {
+                for uri in [
+                    format!("https://example.com/{bad}a"),
+                    format!("https://example.com/{bad}"),
+                    format!("{bad}https://example.com/"),
+                ] {
+                    assert!(with(field, json!(uri)).is_err(), "{field} {uri:?}");
+                }
+            }
+        }
         assert!(with("token_endpoint_auth_method", json!("client_secret_basic")).is_err());
         assert!(with("application_type", json!("desktop")).is_err());
         assert!(with("client_name", json!(7)).is_err());

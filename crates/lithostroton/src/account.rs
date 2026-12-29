@@ -732,7 +732,7 @@ async fn sign_out_everything(state: &AppState, user_id: &str) -> String {
     let mut failed = 0;
     for d in &devices {
         if let Err(e) = state.host.end_session(user_id, &d.device_id).await {
-            tracing::error!(error = %e, device_id = %d.device_id, "signing out a session failed");
+            tracing::error!(error = %e, device_id = d.device_id, "signing out a session failed");
             failed += 1;
         }
     }

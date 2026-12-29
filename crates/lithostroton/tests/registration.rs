@@ -134,6 +134,7 @@ async fn account_password_change_respects_the_configured_minimum() {
         StatusCode::SEE_OTHER
     );
     let page = b.get("account/password").await;
+    assert!(page.body.contains("Use at least 16 characters."));
     let action = format!("action=\"{PREFIX}/account/password\"");
     let csrf = hidden_in(page.body.split(&action).nth(1).unwrap(), "csrf").unwrap();
     let r = b

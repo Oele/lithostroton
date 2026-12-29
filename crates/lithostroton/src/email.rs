@@ -235,10 +235,16 @@ impl Refused<'_> {
 
     /// The attributes that tie the field `id` of the form `form` to the error; `first` says
     /// whether it is its form's first field, which an error about the whole form describes
-    /// and focuses.
-    fn attrs(refused: Option<Self>, form: &str, id: &str, first: bool) -> String {
+    /// and focuses. `help` is the ID of the field's help text, if it has one.
+    fn attrs(
+        refused: Option<Self>,
+        form: &str,
+        id: &str,
+        help: Option<&str>,
+        first: bool,
+    ) -> String {
         let here = refused.is_some_and(|r| r.form == form);
-        field(refused.map(|r| r.error), id, None, here && first)
+        field(refused.map(|r| r.error), id, help, here && first)
     }
 }
 
@@ -300,7 +306,7 @@ fn address_page(
     let token = hidden("csrf", &csrf.token(state, "account_email"));
     let alert = |form: &str| Refused::alert_for(refused, form);
     let attrs = |form: &str, name: &str, first: bool| {
-        Refused::attrs(refused, form, &format!("{form}-{name}"), first)
+        Refused::attrs(refused, form, &format!("{form}-{name}"), None, first)
     };
     // the fields of each form have IDs of their own: `<form>-current`, `<form>-address`
     let password = |form: &str| {
@@ -589,7 +595,11 @@ fn recovery_page(state: &AppState, headers: &HeaderMap, answer: Option<Answer>) 
     let csrf = Csrf::of(state, headers);
     let refused = answer.and_then(Answer::refused);
     let requested = answer.and_then(Answer::sent_to);
-    let attrs = |form: &str, id: &str, first: bool| Refused::attrs(refused, form, id, first);
+    let attrs = |form: &str, id: &str, help: Option<&str>, first: bool| {
+        Refused::attrs(refused, form, id, help, first)
+    };
+    let policy = &state.config.registration_policy;
+    let (new_hint, new_help) = policy.password_help("recover-new-help");
     let message = match requested {
         Some(address) => format!(
             "<p role=\"status\" id=\"{RECOVER_SENT}\">{}</p>",
@@ -614,7 +624,7 @@ fn recovery_page(state: &AppState, headers: &HeaderMap, answer: Option<Answer>) 
          <input type=\"text\" id=\"recover-code\" name=\"code\" autocomplete=\"one-time-code\" \
          autocapitalize=\"characters\" spellcheck=\"false\" required{code_attrs}>\n\
          <label for=\"recover-new\">{new_label}</label>\n\
-         <input type=\"password\" id=\"recover-new\" name=\"new\" autocomplete=\"new-password\" required{new_attrs}>\n\
+         <input type=\"password\" id=\"recover-new\" name=\"new\" autocomplete=\"new-password\" required{new_attrs}>\n{new_hint}\
          <label for=\"recover-new2\">{new2_label}</label>\n\
          <input type=\"password\" id=\"recover-new2\" name=\"new2\" autocomplete=\"new-password\" required{new2_attrs}>\n\
          <p>{consequence}</p>\n\
@@ -632,14 +642,14 @@ fn recovery_page(state: &AppState, headers: &HeaderMap, answer: Option<Answer>) 
         reset_button = t!("Reset password and sign out devices"),
         request_alert = Refused::alert_for(refused, "request"),
         typed = Answer::value(answer, "request"),
-        address_attrs = attrs("request", "recover-address", true),
+        address_attrs = attrs("request", "recover-address", None, true),
         reset_alert = Refused::alert_for(refused, "reset"),
         code_attrs = match requested {
             Some(_) => field(None, "recover-code", Some(RECOVER_SENT), true),
-            None => attrs("reset", "recover-code", true),
+            None => attrs("reset", "recover-code", None, true),
         },
-        new_attrs = attrs("reset", "recover-new", false),
-        new2_attrs = attrs("reset", "recover-new2", false),
+        new_attrs = attrs("reset", "recover-new", new_help, false),
+        new2_attrs = attrs("reset", "recover-new2", None, false),
         path = esc(&state.path("recover")),
         token = hidden("csrf", &csrf.token(state, "recover")),
         request = hidden("action", "request"),

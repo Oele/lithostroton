@@ -326,6 +326,52 @@ async fn fields_say_what_they_take_for_autofill() {
 }
 
 #[tokio::test]
+async fn every_form_for_a_new_password_says_how_long_it_has_to_be() {
+    let said = "Use at least 8 characters.";
+    let lab = full_lab().await;
+    let mut b = lab.browser();
+    let register = b.get("register").await;
+    let recover = b.get("recover").await;
+    let r = b.login("login?next=account", "alice", PASSWORD).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let change = b.get("account/password").await;
+    for (page, id, help) in [
+        (&register, "password", "password-help"),
+        (&recover, "recover-new", "recover-new-help"),
+        (&change, "new", "new-help"),
+    ] {
+        assert_eq!(page.body.matches(said).count(), 1, "{}", page.body);
+        assert!(
+            page.body
+                .contains(&format!("<p class=\"note\" id=\"{help}\">{said}</p>"))
+        );
+        assert_eq!(field(page, id).get("aria-describedby").unwrap(), help);
+    }
+    // a server that takes any length says nothing about it
+    let lab = Lab::with_host(
+        |c| c.registration = true,
+        |host| {
+            host.enable_account_email();
+        },
+    )
+    .await;
+    let mut b = lab.browser();
+    let register = b.get("register").await;
+    let recover = b.get("recover").await;
+    let r = b.login("login?next=account", "alice", PASSWORD).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let change = b.get("account/password").await;
+    for (page, id) in [
+        (&register, "password"),
+        (&recover, "recover-new"),
+        (&change, "new"),
+    ] {
+        assert!(!page.body.contains("Use at least"), "{}", page.body);
+        assert!(!field(page, id).contains_key("aria-describedby"));
+    }
+}
+
+#[tokio::test]
 async fn sign_in_errors_are_tied_to_the_fields() {
     let lab = Lab::new().await;
     let mut b = lab.browser();

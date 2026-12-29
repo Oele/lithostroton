@@ -96,6 +96,23 @@ impl RegistrationPolicy {
                 || self.allowed_emails.iter().any(|r| matches(r, false)))
     }
 
+    /// The sentence below a field for a new password that says how long it has to be, with
+    /// its ID `id` to describe the field by: said before the form is sent, as a refused form
+    /// comes back without its passwords. Nothing if any length will do.
+    pub(crate) fn password_help(&self, id: &'static str) -> (String, Option<&'static str>) {
+        if self.minimum_password_length == 0 {
+            return (String::new(), None);
+        }
+        let help = format!(
+            "<p class=\"note\" id=\"{id}\">{}</p>\n",
+            t!(
+                "Use at least {n} characters.",
+                n = self.minimum_password_length.to_string()
+            )
+        );
+        (help, Some(id))
+    }
+
     pub(crate) fn password_error(&self, password: &str) -> Option<String> {
         (password.chars().count() < self.minimum_password_length).then(|| {
             t!(

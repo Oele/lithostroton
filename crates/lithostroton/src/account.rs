@@ -549,6 +549,8 @@ fn password_page(
     error: Option<FormError>,
     sign_out: bool,
 ) -> Page {
+    let policy = &state.config.registration_policy;
+    let (new_hint, new_help) = policy.password_help("new-help");
     let body = format!(
         "{alert}<form method=\"post\" action=\"{action}\">{csrf}\
          <input type=\"text\" name=\"username\" value=\"{user}\" autocomplete=\"username\" hidden>\n\
@@ -556,7 +558,7 @@ fn password_page(
          <input type=\"password\" id=\"current\" name=\"current\" autocomplete=\"current-password\" \
          required{current_attrs}>\n\
          <label for=\"new\">{new_label}</label>\n\
-         <input type=\"password\" id=\"new\" name=\"new\" autocomplete=\"new-password\" required{new_attrs}>\n\
+         <input type=\"password\" id=\"new\" name=\"new\" autocomplete=\"new-password\" required{new_attrs}>\n{new_hint}\
          <label for=\"new2\">{new2_label}</label>\n\
          <input type=\"password\" id=\"new2\" name=\"new2\" autocomplete=\"new-password\" \
          required{new2_attrs}>\n\
@@ -576,7 +578,7 @@ fn password_page(
         change = t!("Change password"),
         alert = form_alert(error),
         current_attrs = field(error, "current", None, false),
-        new_attrs = field(error, "new", None, false),
+        new_attrs = field(error, "new", new_help, false),
         new2_attrs = field(error, "new2", None, false),
         action = esc(&account_path(state, AccountPage::Password)),
         csrf = hidden("csrf", &csrf.token(state, "password")),

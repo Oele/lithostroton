@@ -508,20 +508,7 @@ async fn register_page(
     error: Option<FormError<'_>>,
 ) -> Page {
     let policy = &state.config.registration_policy;
-    let (password_hint, password_help) = if policy.minimum_password_length > 0 {
-        (
-            format!(
-                "<p class=\"note\" id=\"password-help\">{}</p>\n",
-                t!(
-                    "Use at least {n} characters.",
-                    n = policy.minimum_password_length.to_string()
-                )
-            ),
-            Some("password-help"),
-        )
-    } else {
-        (String::new(), None)
-    };
+    let (password_hint, password_help) = policy.password_help("password-help");
     let mail_form = crate::registration_email::fields(state, csrf, next, error, typed.send_email);
     // after a code was sent, the account form holds its address too
     let sent_to = typed.send_email.sent_to();

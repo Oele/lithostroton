@@ -159,7 +159,7 @@ async fn the_log_says_why_a_page_could_not_be_made() {
         .json();
     let link = format!("link?code={}", grant["user_code"].as_str().unwrap());
     let mut browser = lab.browser();
-    browser.login("login", "alice", PASSWORD).await;
+    browser.sign_app_in(&client, "DEVICE0").await;
     let consent = browser.get(&authorize).await.location();
     log.take();
 
@@ -175,7 +175,13 @@ async fn the_log_says_why_a_page_could_not_be_made() {
                 assert_eq!(said, "", "{page}");
                 break;
             }
-            assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{page} {call}");
+            if r.status == StatusCode::OK {
+                // the list of sessions, without the name of an app
+                assert_eq!(page, "account/sessions", "{call}");
+                assert!(!r.body.contains("Signed in through"), "{}", r.body);
+            } else {
+                assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{page} {call}");
+            }
             assert!(!r.body.contains("disk"), "{}", r.body);
             assert_eq!(
                 said.matches("the disk is full").count(),

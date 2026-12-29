@@ -96,6 +96,15 @@ impl Next {
         }
     }
 
+    /// The authorization request or the user code of the page that asks whether to let an app
+    /// or a device in.
+    pub(crate) fn question(&self) -> Option<&str> {
+        match self {
+            Self::Authorize(of) | Self::Link(of) => Some(of),
+            Self::Account(_) => None,
+        }
+    }
+
     pub fn parse(s: Option<&str>) -> Next {
         let Some(s) = s else {
             return Next::ACCOUNT;
@@ -421,7 +430,7 @@ pub(crate) async fn login_submit(
         }
         Err(e) => return unavailable(&state, e),
     };
-    match session::start_checked(&state, &user, generation, next.authorization_request()).await {
+    match session::start_checked(&state, &user, generation, &next).await {
         Ok(cookie) => {
             tracing::info!(user_id = %user.user_id, "signed in");
             let mut resp = see_other(&next.path(&state));
@@ -817,7 +826,7 @@ pub(crate) async fn register_submit(
         }
     };
     tracing::info!(user_id = %user.user_id, "account created");
-    match session::start_registered(&state, &user, next.authorization_request()).await {
+    match session::start_registered(&state, &user, &next).await {
         Ok(cookie) => {
             let mut resp = see_other(&next.path(&state));
             resp.headers_mut().append(http::header::SET_COOKIE, cookie);

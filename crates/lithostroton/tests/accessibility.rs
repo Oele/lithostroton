@@ -1240,10 +1240,10 @@ async fn closed_registration_points_to_sign_in_for_the_same_request() {
 async fn device_answer_errors_come_back_on_the_code_page() {
     let lab = Lab::new().await;
     let mut b = lab.browser();
-    b.login("login?next=account", "alice", PASSWORD).await;
+    let client_id = lab.register_web().await;
+    b.sign_app_in(&client_id, "WEB").await;
     let page = b.get("link?code=BBBBBBBB").await;
     assert_eq!(page.status, StatusCode::NOT_FOUND);
-    let client_id = lab.register_web().await;
     let d = lab
         .post_form(
             "oauth2/device",

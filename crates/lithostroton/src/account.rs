@@ -309,11 +309,13 @@ pub(crate) async fn profile_submit(
 
 async fn client_name(state: &AppState, client_id: Option<&str>) -> Option<String> {
     let id = client_id?;
-    client::find(state, id)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|c| c.metadata.shown_name())
+    match client::find(state, id).await {
+        Ok(client) => client?.metadata.shown_name(),
+        Err(e) => {
+            tracing::warn!(error = ?e, "an account page does not say which app a session is of");
+            None
+        }
+    }
 }
 
 fn session_name(d: &Device) -> String {
@@ -529,6 +531,9 @@ pub(crate) async fn sign_out_submit(
         Ok(None) => return no_such_session(&state, &csrf, &current),
         Err(e) => return unavailable(&state, e),
     }
+    if let Err(e) = session::sign_out_here(&state, &current, device_id).await {
+        return unavailable(&state, e);
+    }
     if let Err(e) = state
         .host
         .end_session(&current.user.user_id, device_id)
@@ -690,7 +695,7 @@ pub(crate) async fn password_submit(
     }
     tracing::info!(user_id = %current.user.user_id, "password changed");
     // other browsers signed in to these pages are signed out; this one gets a new session
-    let cookie = match session::restart_all(&state, &headers, &current.user.user_id).await {
+    let cookie = match session::restart_all(&state, &current, sign_out).await {
         Ok(c) => c,
         Err(e) => return unavailable(&state, e),
     };

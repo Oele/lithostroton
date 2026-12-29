@@ -369,9 +369,12 @@ async fn allow_device(lab: &Lab, b: &mut Browser<'_>, client: &str, device: &str
         )
         .await
         .json();
-    let page = b
-        .get(d["verification_uri_complete"].as_str().unwrap())
-        .await;
+    let link = d["verification_uri_complete"].as_str().unwrap();
+    let mut page = b.get(link).await;
+    if page.status == StatusCode::SEE_OTHER {
+        b.login(&page.location(), "alice", PASSWORD).await;
+        page = b.get(link).await;
+    }
     let form = page
         .body
         .split(&format!("action=\"{PREFIX}/link\""))

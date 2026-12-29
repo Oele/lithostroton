@@ -797,8 +797,7 @@ async fn complete(state: &AppState, id: &str, headers: &HeaderMap, query: &str) 
                 Err(e) => return failed("homeserver error", e.into()),
             };
             let next = Next::parse(Some(&next));
-            let authenticated_for = next.authorization_request().filter(|_| pending.force_login);
-            let cookie = match session::start(state, &user, authenticated_for).await {
+            let cookie = match session::start(state, &user, &next, pending.force_login).await {
                 Ok(c) => c,
                 Err(e) => return failed("session error", e.into()),
             };

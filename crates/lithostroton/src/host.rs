@@ -264,7 +264,9 @@ pub trait Host: Send + Sync + 'static {
     /// does). Ending a session that does not exist is not an error.
     async fn end_session(&self, user_id: &str, device_id: &str) -> Result<(), HostError>;
 
-    /// The user's devices.
+    /// The user's devices: all of them, however they signed in. Asked for a signed-in browser
+    /// before each use of its session, which ends when a device that was there before is not any
+    /// more: who signs out of an app takes the browser beside it to be signed out as well.
     async fn devices(&self, user_id: &str) -> Result<Vec<Device>, HostError>;
 
     /// Sets or removes the user's display name.

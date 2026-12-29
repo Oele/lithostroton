@@ -58,7 +58,6 @@ async fn admin_scope_checks_user_client_consent_exchange_refresh_and_live_api_ac
             .permits_admin_request(ordinary["access_token"].as_str().unwrap())
     );
     let mut b = lab.browser();
-    b.login("login", "alice", PASSWORD).await;
     let pkce = Pkce::new();
     let params = AuthParams::new(&client, "ADMIN", &pkce).set("scope", &admin_scope("ADMIN"));
 
@@ -66,6 +65,7 @@ async fn admin_scope_checks_user_client_consent_exchange_refresh_and_live_api_ac
     meta["client_name"] = "Second application".into();
     let other = lab.register(meta).await;
     let r = b.get(&params.clone().set("client_id", &other).url()).await;
+    let r = b.login(&r.location(), "alice", PASSWORD).await;
     let refused = b.get(&r.location()).await;
     assert_eq!(
         callback_params(&refused.location())["error"],
@@ -230,7 +230,7 @@ async fn administrative_device_grants_from_before_the_upgrade_are_refused() {
     let client = lab.register_web().await;
     lab.host.set_admin_permission(&lab.alice, &client, true);
     let mut b = lab.browser();
-    b.login("login", "alice", PASSWORD).await;
+    b.sign_app_in(&client, "WEB").await;
     let link_form = |page: &Resp| {
         let form = page
             .body
@@ -286,7 +286,7 @@ async fn administrative_device_grants_from_before_the_upgrade_are_refused() {
     lab.clock.advance(MINUTE);
     let r = poll(&lab, &client, device_code).await;
     assert_oauth_error(&r, StatusCode::BAD_REQUEST, "invalid_grant");
-    assert!(lab.host.device_ids(&lab.alice).is_empty());
+    assert_eq!(lab.host.device_ids(&lab.alice), ["WEB"]);
 }
 
 #[tokio::test]

@@ -116,7 +116,8 @@ pub struct Lifetimes {
     /// The least time between two polls of a device code (RFC 8628 `interval`). Five
     /// seconds, the RFC's default.
     pub device_poll_interval: Duration,
-    /// A signed-in browser. Seven days.
+    /// A signed-in browser, unless its session ends before: when a device of the account signs
+    /// out ([`crate::Host::devices`]), or the password changes. Seven days.
     pub browser_session: Duration,
 }
 

@@ -293,8 +293,7 @@ async fn a_signed_in_browser_goes_straight_to_consent() {
     let client_id = lab.register_web().await;
     let pkce = Pkce::new();
     let mut b = lab.browser();
-    b.authorize_and_allow(&AuthParams::new(&client_id, "DEV1", &pkce))
-        .await;
+    b.sign_app_in(&client_id, "DEV1").await;
     let r = b
         .get(&AuthParams::new(&client_id, "DEV2", &pkce).url())
         .await;

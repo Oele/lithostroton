@@ -274,22 +274,7 @@ impl Lab {
 
     /// The whole authorization code flow for alice, as the client and the browser do it.
     pub async fn sign_in(&self, client_id: &str, device_id: &str) -> Value {
-        let pkce = Pkce::new();
-        let mut browser = self.browser();
-        let code = browser
-            .authorize_and_allow(&AuthParams::new(client_id, device_id, &pkce))
-            .await;
-        let r = self
-            .token(&[
-                ("grant_type", "authorization_code"),
-                ("code", &code),
-                ("redirect_uri", WEB_REDIRECT),
-                ("client_id", client_id),
-                ("code_verifier", &pkce.verifier),
-            ])
-            .await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-        r.json()
+        self.browser().sign_app_in(client_id, device_id).await
     }
 }
 
@@ -602,6 +587,16 @@ impl Browser<'_> {
         assert_eq!(p.get("state").map(String::as_str), Some("st4te"));
         assert_eq!(p.get("iss").map(String::as_str), Some(ISSUER));
         p.get("code").expect("a code").clone()
+    }
+
+    /// The whole flow of an app beside this browser: the answer of the token endpoint.
+    pub async fn sign_app_in(&mut self, client_id: &str, device_id: &str) -> Value {
+        let pkce = Pkce::new();
+        let params = AuthParams::new(client_id, device_id, &pkce);
+        let code = self.authorize_and_allow(&params).await;
+        let r = exchange(self.lab, &code, client_id, WEB_REDIRECT, &pkce.verifier).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        r.json()
     }
 }
 

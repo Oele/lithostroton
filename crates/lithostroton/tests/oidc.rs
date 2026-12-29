@@ -759,6 +759,23 @@ async fn a_forced_login_needs_a_fresh_authentication_upstream() {
 }
 
 #[tokio::test]
+async fn an_external_sign_in_answers_the_request_it_was_for() {
+    let p = provider(None, Key::ed(1, "lab-key")).await;
+    let lab = lab(&p).await;
+    link(&lab, &p, &lab.alice, SUBJECT).await;
+    let client = lab.register_web().await;
+    let mut browser = lab.browser();
+    let request = AuthParams::new(&client, "EXTERNAL", &Pkce::new()).url();
+    let login = browser.get(&request).await.location();
+    let callback = begin(&mut browser, &login, "login").await;
+    let consent = browser.get(&callback).await.location();
+    let page = browser.get(&consent).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.location());
+    let r = browser.answer_consent(&page, "allow").await;
+    assert!(callback_params(&r.location()).contains_key("code"));
+}
+
+#[tokio::test]
 async fn a_callback_with_an_error_or_another_issuer_is_refused() {
     let p = provider(None, Key::ed(1, "lab-key")).await;
     let lab = lab(&p).await;

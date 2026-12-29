@@ -359,6 +359,47 @@ async fn deactivation_password_shares_the_password_rate_limits() {
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
 }
 
+/// A device asks for a code and the user of the signed-in browser allows it. Returns the
+/// device code to poll with.
+async fn allow_device(lab: &Lab, b: &mut Browser<'_>, client: &str, device: &str) -> String {
+    let d = lab
+        .post_form(
+            "oauth2/device",
+            &[("client_id", client), ("scope", &scope(device))],
+        )
+        .await
+        .json();
+    let page = b
+        .get(d["verification_uri_complete"].as_str().unwrap())
+        .await;
+    let form = page
+        .body
+        .split(&format!("action=\"{PREFIX}/link\""))
+        .nth(1)
+        .unwrap();
+    let (csrf, user_code) = (
+        hidden_in(form, "csrf").unwrap(),
+        hidden_in(form, "code").unwrap(),
+    );
+    let answer = [
+        ("csrf", csrf.as_str()),
+        ("code", &user_code),
+        ("action", "allow"),
+    ];
+    let r = b.post("link", &answer).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    d["device_code"].as_str().unwrap().to_owned()
+}
+
+async fn poll(lab: &Lab, client: &str, device_code: &str) -> Resp {
+    lab.token(&[
+        ("client_id", client),
+        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ("device_code", device_code),
+    ])
+    .await
+}
+
 #[tokio::test]
 async fn deactivation_ends_pending_grants_and_a_repeat_is_harmless() {
     let lab = Lab::new().await;
@@ -370,36 +411,7 @@ async fn deactivation_ends_pending_grants_and_a_repeat_is_harmless() {
     let code = app
         .authorize_and_allow(&AuthParams::new(&client, "LAPTOP", &pkce))
         .await;
-    let d = lab
-        .post_form(
-            "oauth2/device",
-            &[("client_id", &client), ("scope", &scope("PHONE"))],
-        )
-        .await
-        .json();
-    let page = app
-        .get(d["verification_uri_complete"].as_str().unwrap())
-        .await;
-    let form = page
-        .body
-        .split(&format!("action=\"{PREFIX}/link\""))
-        .nth(1)
-        .unwrap();
-    let (link_csrf, user_code) = (
-        hidden_in(form, "csrf").unwrap(),
-        hidden_in(form, "code").unwrap(),
-    );
-    let r = app
-        .post(
-            "link",
-            &[
-                ("csrf", &link_csrf),
-                ("code", &user_code),
-                ("action", "allow"),
-            ],
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let device_code = allow_device(&lab, &mut app, &client, "PHONE").await;
 
     let mut b = signed_in_browser(&lab).await;
     let page = b.get("account/deactivate").await;
@@ -411,13 +423,7 @@ async fn deactivation_ends_pending_grants_and_a_repeat_is_harmless() {
 
     let r = exchange(&lab, &code, &client, WEB_REDIRECT, &pkce.verifier).await;
     assert_oauth_error(&r, StatusCode::BAD_REQUEST, "invalid_grant");
-    let r = lab
-        .token(&[
-            ("client_id", &client),
-            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-            ("device_code", d["device_code"].as_str().unwrap()),
-        ])
-        .await;
+    let r = poll(&lab, &client, &device_code).await;
     assert_oauth_error(&r, StatusCode::BAD_REQUEST, "invalid_grant");
     assert!(lab.host.device_ids(&lab.alice).is_empty());
 
@@ -615,6 +621,56 @@ async fn a_password_change_signs_other_browsers_out() {
         .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     assert_eq!(other.get("account/").await.status, StatusCode::OK);
+}
+
+/// A password changed at the homeserver itself, through its own API or by an administrator:
+/// these pages hear of it only from the credential version, with or without email.
+#[tokio::test]
+async fn a_password_changed_elsewhere_ends_browsers_and_what_they_allowed() {
+    for email in [false, true] {
+        let lab = Lab::new().await;
+        if email {
+            lab.host.enable_account_email();
+        }
+        let client = lab.register_web().await;
+        let mut b = signed_in_browser(&lab).await;
+        let mut kept = lab.browser();
+        lab.host.add_user("bob", PASSWORD);
+        let r = kept.login("login?next=account", "bob", PASSWORD).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+        let pkce = Pkce::new();
+        let code = b
+            .authorize_and_allow(&AuthParams::new(&client, "LAPTOP", &pkce))
+            .await;
+        let device_code = allow_device(&lab, &mut b, &client, "PHONE").await;
+        assert_eq!(b.get("account/").await.status, StatusCode::OK);
+
+        // even to the same password
+        lab.host.set_password(&lab.alice, PASSWORD).await.unwrap();
+        let r = exchange(&lab, &code, &client, WEB_REDIRECT, &pkce.verifier).await;
+        assert_oauth_error(&r, StatusCode::BAD_REQUEST, "invalid_grant");
+        let r = poll(&lab, &client, &device_code).await;
+        assert_oauth_error(&r, StatusCode::BAD_REQUEST, "invalid_grant");
+        assert!(lab.host.device_ids(&lab.alice).is_empty());
+        let r = b.get("account/").await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+        assert!(r.location().contains("/login?"), "{}", r.location());
+        // and the browser cannot allow another app
+        let r = b
+            .get(&AuthParams::new(&client, "TABLET", &Pkce::new()).url())
+            .await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+        assert!(r.location().contains("/login?"), "{}", r.location());
+
+        // another user's browser stays, and a new sign-in works
+        assert_eq!(kept.get("account/").await.status, StatusCode::OK);
+        let mut b = signed_in_browser(&lab).await;
+        let code = b
+            .authorize_and_allow(&AuthParams::new(&client, "LAPTOP", &pkce))
+            .await;
+        let r = exchange(&lab, &code, &client, WEB_REDIRECT, &pkce.verifier).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
 }
 
 #[tokio::test]

@@ -1,13 +1,12 @@
 //! An in-memory implementation of the upstream identity map for the lab, and the checks of
 //! the [`ExternalIdentities`] contract.
 
-use super::{ContractViolation, HostError, MemoryHost, Ordering, User, call, expect};
+use super::{
+    ContractViolation, HostError, MemoryHost, NOT_A_VERSION, Ordering, User, call, expect,
+};
 use crate::{ExternalIdentities, Host, VerifiedIdentity, crypto};
 use async_trait::async_trait;
 use std::collections::hash_map::Entry;
-
-/// A revision no host hands out.
-const NOT_A_REVISION: &str = "lithocheck-not-a-revision";
 
 /// Random lowercase letters and digits.
 fn random() -> String {
@@ -37,24 +36,24 @@ async fn owner(
     Ok(call(ids.lookup(issuer, subject).await, "lookup")?.map(|u| u.user_id))
 }
 
-async fn revision(
-    ids: &dyn ExternalIdentities,
-    user_id: &str,
-) -> Result<String, ContractViolation> {
-    call(ids.account_revision(user_id).await, "account_revision")?
-        .ok_or_else(|| ContractViolation("account_revision of an active user is None".into()))
+/// The credential version of an active user.
+async fn version(host: &dyn Host, user_id: &str) -> Result<String, ContractViolation> {
+    call(host.user(user_id).await, "user")?
+        .map(|user| user.credential_version)
+        .ok_or_else(|| ContractViolation("user() of an active user is None".into()))
 }
 
 /// The checks with one active user, which [`super::check_host`] runs when the host offers
 /// [`ExternalIdentities`]. They link and unlink made-up identities at `lithocheck.invalid`.
 pub(super) async fn check_alone(
+    host: &dyn Host,
     ids: &dyn ExternalIdentities,
     user_id: &str,
 ) -> Result<(), ContractViolation> {
-    let rev = revision(ids, user_id).await?;
+    let current = version(host, user_id).await?;
     expect(
-        revision(ids, user_id).await? == rev,
-        "account_revision changed without a change of credentials",
+        version(host, user_id).await? == current,
+        "the credential version changed without a change of credentials",
     )?;
     let identity = made_up_identity();
     let (issuer, subject) = (identity.issuer.as_str(), identity.subject.as_str());
@@ -63,16 +62,16 @@ pub(super) async fn check_alone(
         "lookup found an identity nobody linked",
     )?;
     expect(
-        !call(ids.link(user_id, &identity, NOT_A_REVISION).await, "link")?,
-        "link accepted a wrong revision",
+        !call(ids.link(user_id, &identity, NOT_A_VERSION).await, "link")?,
+        "link accepted a wrong credential version",
     )?;
     expect(
         owner(ids, issuer, subject).await?.is_none(),
-        "link with a wrong revision linked the identity",
+        "link with a wrong credential version linked the identity",
     )?;
     expect(
-        call(ids.link(user_id, &identity, &rev).await, "link")?,
-        "link refused an unowned identity for an active user with the current revision",
+        call(ids.link(user_id, &identity, &current).await, "link")?,
+        "link refused an unowned identity for an active user with the current credential version",
     )?;
     expect(
         owner(ids, issuer, subject).await?.as_deref() == Some(user_id),
@@ -84,7 +83,7 @@ pub(super) async fn check_alone(
         "linked() does not list a linked identity",
     )?;
     expect(
-        call(ids.link(user_id, &identity, &rev).await, "link")?,
+        call(ids.link(user_id, &identity, &current).await, "link")?,
         "link refused an identity the user already owns",
     )?;
     for (iss, sub) in [
@@ -96,7 +95,7 @@ pub(super) async fn check_alone(
             "lookup ignores the case of the issuer or subject",
         )?;
         expect(
-            !call(ids.unlink(user_id, &iss, &sub, &rev).await, "unlink")?,
+            !call(ids.unlink(user_id, &iss, &sub, &current).await, "unlink")?,
             "unlink ignores the case of the issuer or subject",
         )?;
     }
@@ -105,29 +104,32 @@ pub(super) async fn check_alone(
     let nobody = format!("@lithocheck-nobody-{}:{server}", random());
     let other = made_up_identity();
     expect(
-        call(ids.account_revision(&nobody).await, "account_revision")?.is_none(),
-        "account_revision of an unknown user is not None",
+        call(host.user(&nobody).await, "user")?.is_none(),
+        "user() of an unknown user is not None",
     )?;
     expect(
-        !call(ids.link(&nobody, &other, &rev).await, "link")?
+        !call(ids.link(&nobody, &other, &current).await, "link")?
             && owner(ids, &other.issuer, &other.subject).await?.is_none(),
         "link linked an identity to an unknown user",
     )?;
 
     expect(
         !call(
-            ids.unlink(user_id, issuer, subject, NOT_A_REVISION).await,
+            ids.unlink(user_id, issuer, subject, NOT_A_VERSION).await,
             "unlink",
         )?,
-        "unlink accepted a wrong revision",
+        "unlink accepted a wrong credential version",
     )?;
     expect(
         owner(ids, issuer, subject).await?.as_deref() == Some(user_id),
-        "unlink with a wrong revision removed the identity",
+        "unlink with a wrong credential version removed the identity",
     )?;
     expect(
-        call(ids.unlink(user_id, issuer, subject, &rev).await, "unlink")?,
-        "unlink refused the user's own identity with the current revision",
+        call(
+            ids.unlink(user_id, issuer, subject, &current).await,
+            "unlink",
+        )?,
+        "unlink refused the user's own identity with the current credential version",
     )?;
     expect(
         owner(ids, issuer, subject).await?.is_none(),
@@ -142,8 +144,8 @@ pub(super) async fn check_alone(
 
 /// Checks [`Host::external_identities`] with two users who may sign in, with their passwords:
 /// what [`super::check_host`] checks with one, and that an identity belongs to one user at a
-/// time, that only its owner can unlink it, and that a password change changes the account
-/// revision, so that a link or unlink confirmed with the old password fails. It changes the
+/// time, that only its owner can unlink it, and that a link or unlink confirmed with the
+/// password from before a password change fails. It changes the
 /// first user's password and changes it back, if the host supports [`Host::set_password`]. It
 /// links and unlinks made-up identities at `lithocheck.invalid`.
 pub async fn check_external_identities(
@@ -164,7 +166,7 @@ pub async fn check_external_identities(
     }
     let (a, b) = (users[0].as_str(), users[1].as_str());
     expect(a != b, "the two users are the same")?;
-    check_alone(ids, a).await?;
+    check_alone(host, ids, a).await?;
     check_pair(host, ids, (a, password), b).await
 }
 
@@ -174,16 +176,16 @@ async fn check_pair(
     (a, password): (&str, &str),
     b: &str,
 ) -> Result<(), ContractViolation> {
-    let mut rev_a = revision(ids, a).await?;
-    let rev_b = revision(ids, b).await?;
+    let mut ver_a = version(host, a).await?;
+    let ver_b = version(host, b).await?;
     let identity = made_up_identity();
     let (issuer, subject) = (identity.issuer.as_str(), identity.subject.as_str());
     expect(
-        call(ids.link(a, &identity, &rev_a).await, "link")?,
-        "link refused an unowned identity for an active user with the current revision",
+        call(ids.link(a, &identity, &ver_a).await, "link")?,
+        "link refused an unowned identity for an active user with the current credential version",
     )?;
     expect(
-        !call(ids.link(b, &identity, &rev_b).await, "link")?,
+        !call(ids.link(b, &identity, &ver_b).await, "link")?,
         "link linked an identity that belongs to another user",
     )?;
     expect(
@@ -195,7 +197,7 @@ async fn check_pair(
         "linked() lists another user's identity",
     )?;
     expect(
-        !call(ids.unlink(b, issuer, subject, &rev_b).await, "unlink")?,
+        !call(ids.unlink(b, issuer, subject, &ver_b).await, "unlink")?,
         "unlink removed another user's identity",
     )?;
     expect(
@@ -208,36 +210,36 @@ async fn check_pair(
         .await
     {
         Ok(()) => {
-            let changed = call(ids.account_revision(a).await, "account_revision");
+            let changed = version(host, a).await;
             call(
                 host.set_password(a, password).await,
                 "set_password back to the original password",
             )?;
             expect(
-                changed?.is_some_and(|r| r != rev_a),
-                "account_revision did not change with the password",
+                changed? != ver_a,
+                "the credential version did not change with the password",
             )?;
             let other = made_up_identity();
             expect(
-                !call(ids.link(a, &other, &rev_a).await, "link")?,
-                "link accepted the revision from before a password change",
+                !call(ids.link(a, &other, &ver_a).await, "link")?,
+                "link accepted the credential version from before a password change",
             )?;
             expect(
-                !call(ids.unlink(a, issuer, subject, &rev_a).await, "unlink")?,
-                "unlink accepted the revision from before a password change",
+                !call(ids.unlink(a, issuer, subject, &ver_a).await, "unlink")?,
+                "unlink accepted the credential version from before a password change",
             )?;
-            rev_a = revision(ids, a).await?;
+            ver_a = version(host, a).await?;
         }
         Err(HostError::Unsupported) => {}
         Err(e) => return Err(ContractViolation(format!("set_password failed: {e}"))),
     }
 
     expect(
-        call(ids.unlink(a, issuer, subject, &rev_a).await, "unlink")?,
-        "unlink refused the user's own identity with the current revision",
+        call(ids.unlink(a, issuer, subject, &ver_a).await, "unlink")?,
+        "unlink refused the user's own identity with the current credential version",
     )?;
     expect(
-        call(ids.link(b, &identity, &rev_b).await, "link")?,
+        call(ids.link(b, &identity, &ver_b).await, "link")?,
         "an unlinked identity cannot be linked to another user",
     )?;
     expect(
@@ -245,8 +247,8 @@ async fn check_pair(
         "lookup does not find the new owner of an identity",
     )?;
     expect(
-        call(ids.unlink(b, issuer, subject, &rev_b).await, "unlink")?,
-        "unlink refused the user's own identity with the current revision",
+        call(ids.unlink(b, issuer, subject, &ver_b).await, "unlink")?,
+        "unlink refused the user's own identity with the current credential version",
     )
 }
 
@@ -268,10 +270,7 @@ impl ExternalIdentities for MemoryHost {
         else {
             return Ok(None);
         };
-        Ok(s.users.get(id).filter(|u| !u.deactivated).map(|u| User {
-            user_id: id.clone(),
-            display_name: u.display_name.clone(),
-        }))
+        Ok(s.users.get(id).and_then(|u| u.active(id)))
     }
 
     async fn linked(&self, user_id: &str) -> Result<Vec<(String, String)>, HostError> {
@@ -286,26 +285,17 @@ impl ExternalIdentities for MemoryHost {
         Ok(links)
     }
 
-    async fn account_revision(&self, user_id: &str) -> Result<Option<String>, HostError> {
-        Ok(self
-            .lock()
-            .users
-            .get(user_id)
-            .filter(|u| !u.deactivated)
-            .map(|u| u.credential_version.clone()))
-    }
-
     async fn link(
         &self,
         user_id: &str,
         identity: &VerifiedIdentity,
-        expected_revision: &str,
+        credential_version: &str,
     ) -> Result<bool, HostError> {
         let mut s = self.lock();
         if !s
             .users
             .get(user_id)
-            .is_some_and(|u| !u.deactivated && u.credential_version == expected_revision)
+            .is_some_and(|u| !u.deactivated && u.credential_version == credential_version)
         {
             return Ok(false);
         }
@@ -324,13 +314,13 @@ impl ExternalIdentities for MemoryHost {
         user_id: &str,
         issuer: &str,
         subject: &str,
-        expected_revision: &str,
+        credential_version: &str,
     ) -> Result<bool, HostError> {
         let mut s = self.lock();
         if !s
             .users
             .get(user_id)
-            .is_some_and(|u| !u.deactivated && u.credential_version == expected_revision)
+            .is_some_and(|u| !u.deactivated && u.credential_version == credential_version)
         {
             return Ok(false);
         }
@@ -390,7 +380,7 @@ mod tests {
 
     #[derive(Clone, Copy, PartialEq)]
     enum Flaw {
-        IgnoresRevision,
+        IgnoresVersion,
         TakesIdentities,
         UnlinksAnyone,
     }
@@ -405,34 +395,30 @@ mod tests {
             self.host.linked(user_id).await
         }
 
-        async fn account_revision(&self, user_id: &str) -> Result<Option<String>, HostError> {
-            self.host.account_revision(user_id).await
-        }
-
         async fn link(
             &self,
             user_id: &str,
             identity: &VerifiedIdentity,
-            expected_revision: &str,
+            credential_version: &str,
         ) -> Result<bool, HostError> {
             let key = (identity.issuer.clone(), identity.subject.clone());
-            let current = self.host.account_revision(user_id).await?;
+            let current = self.host.user(user_id).await?.map(|u| u.credential_version);
             match self.flaw {
-                Flaw::IgnoresRevision if current.is_some() => {
+                Flaw::IgnoresVersion if current.is_some() => {
                     self.host
                         .lock()
                         .external_identities
                         .insert(key, user_id.to_owned());
                     Ok(true)
                 }
-                Flaw::TakesIdentities if current.as_deref() == Some(expected_revision) => {
+                Flaw::TakesIdentities if current.as_deref() == Some(credential_version) => {
                     self.host
                         .lock()
                         .external_identities
                         .insert(key, user_id.to_owned());
                     Ok(true)
                 }
-                _ => self.host.link(user_id, identity, expected_revision).await,
+                _ => self.host.link(user_id, identity, credential_version).await,
             }
         }
 
@@ -441,15 +427,15 @@ mod tests {
             user_id: &str,
             issuer: &str,
             subject: &str,
-            expected_revision: &str,
+            credential_version: &str,
         ) -> Result<bool, HostError> {
             let key = (issuer.to_owned(), subject.to_owned());
-            let current = self.host.account_revision(user_id).await?;
-            if self.flaw == Flaw::UnlinksAnyone && current.as_deref() == Some(expected_revision) {
+            let current = self.host.user(user_id).await?.map(|u| u.credential_version);
+            if self.flaw == Flaw::UnlinksAnyone && current.as_deref() == Some(credential_version) {
                 return Ok(self.host.lock().external_identities.remove(&key).is_some());
             }
             self.host
-                .unlink(user_id, issuer, subject, expected_revision)
+                .unlink(user_id, issuer, subject, credential_version)
                 .await
         }
     }
@@ -457,7 +443,10 @@ mod tests {
     #[tokio::test]
     async fn the_identity_checks_find_a_broken_contract() {
         for (flaw, found) in [
-            (Flaw::IgnoresRevision, "link accepted a wrong revision"),
+            (
+                Flaw::IgnoresVersion,
+                "link accepted a wrong credential version",
+            ),
             (
                 Flaw::TakesIdentities,
                 "link linked an identity that belongs to another user",
@@ -471,7 +460,7 @@ mod tests {
             let alice = host.add_user("alice", "initial password");
             let bob = host.add_user("bob", "another password");
             let careless = Careless { host, flaw };
-            let result = match check_alone(&careless, &alice).await {
+            let result = match check_alone(&careless.host, &careless, &alice).await {
                 Ok(()) => {
                     check_pair(
                         &careless.host,
@@ -488,12 +477,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn identity_ownership_and_local_revision_are_checked_together() {
+    async fn identity_ownership_and_credential_version_are_checked_together() {
         let host = MemoryHost::new("example.org", ManualClock::new().clock());
         let alice = host.add_user("alice", "initial password");
         let bob = host.add_user("bob", "another password");
-        let revision = host.account_revision(&alice).await.unwrap().unwrap();
-        let other_revision = host.account_revision(&bob).await.unwrap().unwrap();
+        let current = version(&host, &alice).await.unwrap();
+        let other = version(&host, &bob).await.unwrap();
         let identity = VerifiedIdentity {
             issuer: "https://id.example.org".into(),
             subject: "subject".into(),
@@ -507,11 +496,11 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(host.link(&alice, &identity, &revision).await.unwrap());
-        assert!(!host.link(&bob, &identity, &other_revision).await.unwrap());
+        assert!(host.link(&alice, &identity, &current).await.unwrap());
+        assert!(!host.link(&bob, &identity, &other).await.unwrap());
         assert!(
             !host
-                .unlink(&bob, &identity.issuer, &identity.subject, &other_revision)
+                .unlink(&bob, &identity.issuer, &identity.subject, &other)
                 .await
                 .unwrap()
         );
@@ -524,14 +513,14 @@ mod tests {
             alice
         );
         host.set_password(&alice, "changed password").await.unwrap();
-        assert!(!host.link(&alice, &identity, &revision).await.unwrap());
-        let revision = host.account_revision(&alice).await.unwrap().unwrap();
+        assert!(!host.link(&alice, &identity, &current).await.unwrap());
+        let current = version(&host, &alice).await.unwrap();
         assert!(
-            host.unlink(&alice, &identity.issuer, &identity.subject, &revision)
+            host.unlink(&alice, &identity.issuer, &identity.subject, &current)
                 .await
                 .unwrap()
         );
-        assert!(host.link(&bob, &identity, &other_revision).await.unwrap());
+        assert!(host.link(&bob, &identity, &other).await.unwrap());
         host.deactivate(&bob);
         assert!(
             host.lookup(&identity.issuer, &identity.subject)

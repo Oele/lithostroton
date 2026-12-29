@@ -420,10 +420,10 @@ fn identity(p: &Provider, subject: &str) -> VerifiedIdentity {
 
 /// Links the provider's identity `subject` to `user_id`, as the host's provisioning can.
 async fn link(lab: &Lab, p: &Provider, user_id: &str, subject: &str) {
-    let revision = lab.host.account_revision(user_id).await.unwrap().unwrap();
+    let user = lab.host.user(user_id).await.unwrap().unwrap();
     assert!(
         lab.host
-            .link(user_id, &identity(p, subject), &revision)
+            .link(user_id, &identity(p, subject), &user.credential_version)
             .await
             .unwrap()
     );

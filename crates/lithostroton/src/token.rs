@@ -275,8 +275,12 @@ pub(crate) async fn start_session(
             "the approving session was revoked",
         ));
     }
-    if state.host.user(user_id).await?.is_none() {
+    let Some(user) = state.host.user(user_id).await? else {
         return Err(OAuthError::invalid_grant("the user can no longer sign in"));
+    };
+    // the host checks it again as it creates the session
+    if credential_version != Some(&user.credential_version) {
+        return Err(OAuthError::invalid_grant("sign in again"));
     }
     let new = NewSession {
         user_id: user_id.to_owned(),
@@ -284,24 +288,14 @@ pub(crate) async fn start_session(
         client_id: client.client_id.clone(),
         client_name: client.metadata.shown_name(),
         scope: scope.to_owned(),
+        credential_version: user.credential_version,
     };
     client::keep(state, client).await?;
     if crate::admin::requested(scope) {
         let admin = admin_policy(state, user_id, &client.client_id).await?;
-        if state.host.account_email().is_some() != credential_version.is_some() {
-            return Err(OAuthError::invalid_grant("sign in again"));
-        }
-        return Ok(admin.create_admin_session(new, credential_version).await?);
+        return Ok(admin.create_admin_session(new).await?);
     }
-    match state.host.account_email() {
-        Some(mail) => {
-            let version =
-                credential_version.ok_or_else(|| OAuthError::invalid_grant("sign in again"))?;
-            Ok(mail.create_session_versioned(new, version).await?)
-        }
-        None if credential_version.is_none() => Ok(state.host.create_session(new).await?),
-        None => Err(OAuthError::invalid_grant("sign in again")),
-    }
+    Ok(state.host.create_session(new).await?)
 }
 
 /// The host's administrator policy, if it still lets this user give this client administrator

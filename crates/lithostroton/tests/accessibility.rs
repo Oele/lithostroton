@@ -11,7 +11,8 @@ use std::collections::{HashMap, HashSet};
 use common::*;
 use http::StatusCode;
 use lithostroton::{
-    ExternalIdentities, OidcProvider, RateLimit, RateLimits, RegistrationTerms, VerifiedIdentity,
+    ExternalIdentities, Host, OidcProvider, RateLimit, RateLimits, RegistrationTerms,
+    VerifiedIdentity,
 };
 
 type Attrs = HashMap<String, String>;
@@ -995,12 +996,7 @@ async fn too_many_recovery_attempts_is_an_error_about_the_reset_form() {
 /// The lab of [`full_lab`] with alice's account linked to an identity at its provider.
 async fn linked_lab() -> Lab {
     let lab = full_lab().await;
-    let revision = lab
-        .host
-        .account_revision(&lab.alice)
-        .await
-        .unwrap()
-        .unwrap();
+    let alice = lab.host.user(&lab.alice).await.unwrap().unwrap();
     let identity = VerifiedIdentity {
         issuer: "https://id.example.com".into(),
         subject: "alices-subject".into(),
@@ -1010,7 +1006,7 @@ async fn linked_lab() -> Lab {
     };
     assert!(
         lab.host
-            .link(&lab.alice, &identity, &revision)
+            .link(&lab.alice, &identity, &alice.credential_version)
             .await
             .unwrap()
     );

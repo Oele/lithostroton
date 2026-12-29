@@ -19,7 +19,7 @@ use serde::Deserialize;
 use crate::{
     client,
     form::Params,
-    host::{AccountDeactivation, Device, HostError},
+    host::{AccountDeactivation, Device, HostError, User},
     http_util::{Csrf, MONTHS, Peer, SESSION_COOKIE, check_form, civil, see_other, set_cookie},
     lang::{Lang, t},
     login::{AccountPage, Next, bad_form_back, is_device_ref, unavailable, username_key},
@@ -602,14 +602,14 @@ pub(crate) async fn password_form(State(state): State<AppState>, headers: Header
 /// The password field of the forms that ask for it to confirm, for the errors about it.
 const PASSWORD: &[&str] = &["password"];
 
-/// Checks the password of the signed-in user, rate-limited like the sign-in form. `Err` is the
-/// message for the user.
+/// Checks the password of the signed-in user, rate-limited like the sign-in form, and gives
+/// the user it is of. `Err` is the message for the user.
 pub(crate) async fn confirm_password(
     state: &AppState,
     peer: &Peer,
     user_id: &str,
     password: Option<&str>,
-) -> Result<(), Result<&'static str, HostError>> {
+) -> Result<User, Result<&'static str, HostError>> {
     let Some(password) = password else {
         return Err(Ok(t!("Enter your password.")));
     };
@@ -623,7 +623,7 @@ pub(crate) async fn confirm_password(
         return Err(Ok(t!("Too many attempts. Wait a minute and try again.")));
     }
     match state.host.check_password(user_id, password).await {
-        Ok(Some(u)) if u.user_id == user_id => Ok(()),
+        Ok(Some(u)) if u.user_id == user_id => Ok(u),
         Ok(_) => Err(Ok(t!("That password is not right."))),
         Err(e) => Err(Err(e)),
     }
@@ -674,7 +674,7 @@ pub(crate) async fn password_submit(
         return refuse(FormError::about(NEW, &message));
     }
     match confirm_password(&state, &peer, &current.user.user_id, form.get("current")).await {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(Ok(msg)) => return refuse(FormError::about(&["current"], msg)),
         Err(Err(e)) => return unavailable(&state, e),
     }
@@ -864,7 +864,7 @@ pub(crate) async fn deactivate_submit(
         Some(_) => return back(),
     };
     match confirm_password(&state, &peer, user_id, form.get("password")).await {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(Ok(msg)) => {
             return deactivation_page(
                 &state,
@@ -987,7 +987,7 @@ pub(crate) async fn cross_signing_submit(
     }
     let csrf = Csrf::of(&state, &headers);
     match confirm_password(&state, &peer, &current.user.user_id, form.get("password")).await {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(Ok(msg)) => {
             return cross_signing_page(
                 &state,

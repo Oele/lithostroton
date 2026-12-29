@@ -18,6 +18,14 @@ pub struct User {
     /// The full Matrix user ID, `@localpart:server.name`.
     pub user_id: String,
     pub display_name: Option<String>,
+    /// Which credentials the account has now: an opaque value, no secret, that becomes another
+    /// one in the same transaction as every change of the password (through whichever API, and
+    /// a recovery or an administrator's reset too) and as a deactivation, and never becomes an
+    /// earlier one again. A counter with the account will do.
+    ///
+    /// A browser that signed in, and what it approved, count for as long as it stays the same.
+    /// A host that also wants them to end at another moment gives the account a new version.
+    pub credential_version: String,
 }
 
 /// What [`Host::create_session`] creates: a device for a user, with tokens for a client.
@@ -36,6 +44,8 @@ pub struct NewSession {
     /// The scope granted, space-separated. The host keeps it with the session and gives it
     /// back in [`Session::scope`].
     pub scope: String,
+    /// The [`User::credential_version`] of the sign-in that approved the session.
+    pub credential_version: String,
 }
 
 /// A session as the host knows it: a device of a user and the tokens issued for it.
@@ -202,19 +212,27 @@ pub trait Host: Send + Sync + 'static {
     /// For an unknown user, take about as long as for a known one (hash a dummy), so that
     /// timing does not tell which users exist. Lithostroton rate-limits the calls. A host with
     /// a limit of its own on wrong passwords answers `None` over it, after as long, and does
-    /// not have the checks of one user wait for each other: either would tell too.
+    /// not have the checks of one user wait for each other: either would tell too. For sign-in
+    /// by email Lithostroton also calls this with an address no account owns, and with a
+    /// password that cannot match: the same holds for those.
+    ///
+    /// The [`User::credential_version`] is that of the password checked: read both at once.
     async fn check_password(
         &self,
         username: &str,
         password: &str,
     ) -> Result<Option<User>, HostError>;
 
-    /// The user, if they exist and may still sign in (not deactivated, not locked). Asked
-    /// for a signed-in browser before each use of its session.
+    /// The user, if they exist and may still sign in (not deactivated, not locked), with the
+    /// [`User::credential_version`] of now. Asked for a signed-in browser before each use of its
+    /// session.
     async fn user(&self, user_id: &str) -> Result<Option<User>, HostError>;
 
     /// Creates the device `new.device_id` for `new.user_id` with an access token and a
     /// refresh token, keeps `client_id` and `scope` with them, and returns the tokens.
+    /// [`HostError::Refused`] if in the same transaction the user may not sign in any more or
+    /// their credential version is not `new.credential_version`: the password may have changed
+    /// since the session was approved.
     ///
     /// If the user already has a device with that ID, its existing tokens end and the device
     /// is kept with the new tokens, as a password login with a known `device_id` does. The
@@ -300,8 +318,8 @@ pub trait Host: Send + Sync + 'static {
     }
 
     /// Changes the user's password (the user gave the current one and Lithostroton checked
-    /// it with [`Host::check_password`]). The host may end the user's other sessions, as a
-    /// password change through the legacy API can.
+    /// it with [`Host::check_password`]), and with it their credential version. The host may
+    /// end the user's other sessions, as a password change through the legacy API can.
     async fn set_password(&self, _user_id: &str, _new_password: &str) -> Result<(), HostError> {
         Err(HostError::Unsupported)
     }

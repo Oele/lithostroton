@@ -384,19 +384,9 @@ pub(crate) async fn login_submit(
         Ok(g) => g,
         Err(e) => return unavailable(&state, e),
     };
-    let check = async || match state.host.account_email() {
-        Some(mail) => mail
-            .check_password_versioned(identifier, password)
-            .await
-            .map(|pair| pair.map(|(user, version)| (user, Some(version)))),
-        None => state
-            .host
-            .check_password(identifier, password)
-            .await
-            .map(|user| user.map(|user| (user, None))),
-    };
+    let check = async || state.host.check_password(identifier, password).await;
     let mut checked = check().await;
-    if let Ok(Some((user, _))) = &checked
+    if let Ok(Some(user)) = &checked
         && user.user_id != expected
     {
         // the host knows the name as another user ID: check again after reading its generation
@@ -407,14 +397,14 @@ pub(crate) async fn login_submit(
         };
         checked = check()
             .await
-            .map(|c| c.filter(|(user, _)| user.user_id == user_id));
+            .map(|c| c.filter(|user| user.user_id == user_id));
     }
-    let (user, version) = match checked {
-        Ok(Some((user, version)))
+    let user = match checked {
+        Ok(Some(user))
             if !over_limit
                 && (by_email.is_none() || verified_id.as_deref() == Some(&user.user_id)) =>
         {
-            (user, version)
+            user
         }
         Ok(_) => {
             tracing::info!("sign-in with a wrong username or password");
@@ -431,15 +421,7 @@ pub(crate) async fn login_submit(
         }
         Err(e) => return unavailable(&state, e),
     };
-    match session::start_versioned(
-        &state,
-        &user.user_id,
-        generation,
-        version,
-        next.authorization_request(),
-    )
-    .await
-    {
+    match session::start_checked(&state, &user, generation, next.authorization_request()).await {
         Ok(cookie) => {
             tracing::info!(user_id = %user.user_id, "signed in");
             let mut resp = see_other(&next.path(&state));
@@ -835,7 +817,7 @@ pub(crate) async fn register_submit(
         }
     };
     tracing::info!(user_id = %user.user_id, "account created");
-    match session::start_registered(&state, &user.user_id, next.authorization_request()).await {
+    match session::start_registered(&state, &user, next.authorization_request()).await {
         Ok(cookie) => {
             let mut resp = see_other(&next.path(&state));
             resp.headers_mut().append(http::header::SET_COOKIE, cookie);

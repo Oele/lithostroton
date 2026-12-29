@@ -74,10 +74,11 @@ impl MemoryHost {
         if let Some(terms) = evidence.terms {
             accepted_terms.insert(id.clone(), (terms.version.clone(), now));
         }
+        let credential_version = crypto::random_id();
         users.insert(
             id.clone(),
             UserRec {
-                credential_version: crypto::random_id(),
+                credential_version: credential_version.clone(),
                 password: new.password,
                 display_name: None,
                 deactivated: false,
@@ -87,6 +88,7 @@ impl MemoryHost {
         Ok(User {
             user_id: id,
             display_name: None,
+            credential_version,
         })
     }
 }

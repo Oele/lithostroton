@@ -92,15 +92,11 @@ impl AdminAuthorization for MemoryHost {
         Ok(self.lock().allows_admin(user, client))
     }
 
-    async fn create_admin_session(
-        &self,
-        new: NewSession,
-        credential_version: Option<&str>,
-    ) -> Result<Tokens, HostError> {
+    async fn create_admin_session(&self, new: NewSession) -> Result<Tokens, HostError> {
         if !admin::requested(&new.scope) {
             return Err(HostError::Refused("administrator scope is required".into()));
         }
-        self.open_session(new, credential_version)
+        self.open_session(new)
     }
 
     async fn refresh_admin_session(

@@ -58,7 +58,9 @@ has been tested with.
 The homeserver owns users, devices and tokens. It implements the `Host` trait: check a
 password, create a device with an access token and a refresh token, report what a token is,
 refresh, end a session, list devices, and a few more. Lithostroton keeps no copies, and since
-the homeserver issues the tokens, its own token check accepts them.
+the homeserver issues the tokens, its own token check accepts them. With each user the host
+gives the version of their credentials, which it changes with the password: a browser stays
+signed in to these pages for as long as that version stays the same.
 
 Lithostroton's own state (registered clients, sign-ins in progress, browser sessions) goes in a
 `Store`: a small key-value interface a homeserver keeps in one table of its database, or

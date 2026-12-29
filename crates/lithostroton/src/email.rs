@@ -76,28 +76,6 @@ pub enum EmailVerification<'a> {
 /// removal, and deactivation. Deactivation must also release the user's addresses.
 #[async_trait]
 pub trait AccountEmail: Send + Sync {
-    /// Check the password and read the credential version in the same database snapshot.
-    /// Rotate this opaque version atomically when changing a password or deactivating a user.
-    /// Lithostroton also calls this with an address no account owns, and with a password
-    /// that cannot match, so that sign-in by email takes as long for unknown addresses and
-    /// over its rate limit: take as long as for a wrong password of a known user. A limit of
-    /// the host's own must not show here either, see [`crate::Host::check_password`].
-    async fn check_password_versioned(
-        &self,
-        username: &str,
-        password: &str,
-    ) -> Result<Option<(crate::User, String)>, HostError>;
-
-    /// Current credential version of an active user. None for a locked or missing user.
-    async fn credential_version(&self, user_id: &str) -> Result<Option<String>, HostError>;
-
-    /// Check the credential version and create the device/tokens in the same transaction.
-    async fn create_session_versioned(
-        &self,
-        new: crate::NewSession,
-        version: &str,
-    ) -> Result<crate::Tokens, HostError>;
-
     /// The verified addresses of this user.
     async fn addresses(&self, user_id: &str) -> Result<Vec<String>, HostError>;
 
@@ -521,7 +499,7 @@ pub(crate) async fn address_submit(
         .await;
     }
     match account::confirm_password(&state, &peer, user_id, form.get("current")).await {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(Ok(message)) => {
             return refuse(&[&current_field], message, StatusCode::BAD_REQUEST).await;
         }

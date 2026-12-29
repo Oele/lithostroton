@@ -73,14 +73,8 @@ impl AdminAuthorization for Wrapped {
             && self.inner.allows(user_id, client_id).await?)
     }
 
-    async fn create_admin_session(
-        &self,
-        new: NewSession,
-        credential_version: Option<&str>,
-    ) -> Result<Tokens, HostError> {
-        self.inner
-            .create_admin_session(new, credential_version)
-            .await
+    async fn create_admin_session(&self, new: NewSession) -> Result<Tokens, HostError> {
+        self.inner.create_admin_session(new).await
     }
 
     async fn refresh_admin_session(

@@ -330,6 +330,9 @@ pub trait Host: Send + Sync + 'static {
     /// Changes the user's password (the user gave the current one and Lithostroton checked
     /// it with [`Host::check_password`]), and with it their credential version. The host may
     /// end the user's other sessions, as a password change through the legacy API can.
+    ///
+    /// Lithostroton then checks the new password, whose [`User::credential_version`] the browser
+    /// goes on with.
     async fn set_password(&self, _user_id: &str, _new_password: &str) -> Result<(), HostError> {
         Err(HostError::Unsupported)
     }

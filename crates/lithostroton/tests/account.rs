@@ -717,6 +717,36 @@ async fn a_password_change_during_sign_in_signs_that_browser_out() {
 }
 
 #[tokio::test]
+async fn of_two_password_changes_at_once_the_last_one_counts() {
+    for sign_out in [false, true] {
+        let (lab, host) = Lab::with_wrapped_host(|_| {}).await;
+        let client = lab.register_web().await;
+        let mut b = lab.browser();
+        b.sign_app_in(&client, "LAPTOP").await;
+        let page = b.get("account/password").await;
+        let csrf = form_csrf(&page, "account/password");
+        // this browser's change is done, and another's follows before the answer
+        *host.change_password_after_change.lock().unwrap() = Some("the last one".into());
+        let mut fields = vec![
+            ("csrf", &*csrf),
+            ("current", PASSWORD),
+            ("new", "the first one"),
+            ("new2", "the first one"),
+        ];
+        if sign_out {
+            fields.push(("sign_out", "1"));
+        }
+        let r = b.post("account/password", &fields).await;
+        assert_eq!(b.get("account/").await.status, StatusCode::SEE_OTHER);
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+        assert!(r.location().ends_with("/login?next=account:password"));
+        assert_eq!(lab.host.device_ids(&lab.alice).is_empty(), sign_out);
+        let r = b.login("login", "alice", "the last one").await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    }
+}
+
+#[tokio::test]
 async fn a_password_change_can_sign_every_session_out() {
     let lab = Lab::new().await;
     let client_id = lab.register_web().await;

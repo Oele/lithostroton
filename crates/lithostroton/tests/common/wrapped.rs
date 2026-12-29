@@ -27,6 +27,8 @@ pub struct Wrapped {
     /// After the next right password, change the password to this one and revoke the user's
     /// browser sessions, as a password change on the account pages does.
     pub change_password_after_check: Mutex<Option<String>>,
+    /// The same after the next password change on the account pages.
+    pub change_password_after_change: Mutex<Option<String>>,
     /// Names the host knows as another username.
     pub aliases: Mutex<HashMap<String, String>>,
     /// The language of the page ([`lithostroton::page_language`]) at each password check.
@@ -40,6 +42,7 @@ impl Wrapped {
             store,
             admin_allowed: AtomicBool::new(true),
             change_password_after_check: Mutex::new(None),
+            change_password_after_change: Mutex::new(None),
             aliases: Mutex::new(HashMap::new()),
             languages: Mutex::new(Vec::new()),
         }
@@ -161,7 +164,13 @@ impl Host for Wrapped {
     }
 
     async fn set_password(&self, user_id: &str, new_password: &str) -> Result<(), HostError> {
-        self.inner.set_password(user_id, new_password).await
+        self.inner.set_password(user_id, new_password).await?;
+        let change = self.change_password_after_change.lock().unwrap().take();
+        if let Some(other) = change {
+            self.inner.set_password(user_id, &other).await?;
+            self.revoke_browsers(user_id, &other).await;
+        }
+        Ok(())
     }
 
     async fn authenticate(&self, access_token: &str) -> Result<Option<String>, HostError> {

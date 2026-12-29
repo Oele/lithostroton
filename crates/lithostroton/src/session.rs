@@ -402,28 +402,32 @@ pub(crate) async fn invalidate_all(state: &AppState, user_id: &str) -> Result<()
     }
 }
 
-/// Revokes earlier sessions and issues a new cookie for the current browser, or the one that
-/// removes it if the user may not sign in any more. `forget_devices`: the user is about to sign
-/// them all out on these pages, where this browser stays signed in.
+/// Revokes earlier sessions after the user changed the password to `password`, and issues a new
+/// cookie for the current browser. `None` if that is not the password any more: someone else
+/// changed it since, which signs this browser out too. `forget_devices`: the user is about to
+/// sign them all out on these pages, where this browser stays signed in.
 pub(crate) async fn restart_all(
     state: &AppState,
     current: &Current,
+    password: &str,
     forget_devices: bool,
-) -> Result<HeaderValue, OAuthError> {
+) -> Result<Option<HeaderValue>, OAuthError> {
     let user_id = &current.user.user_id;
     invalidate_all(state, user_id).await?;
     state.store.delete(KIND, &current.key).await?;
-    let Some(user) = state.host.user(user_id).await? else {
-        return Ok(set_cookie(state, SESSION_COOKIE, "", Some(0)));
-    };
     let generation = generation(state, user_id).await?;
+    // its credential version is that of this password, not of one that came after it
+    let checked = state.host.check_password(user_id, password).await?;
+    let Some(user) = checked.filter(|u| u.user_id == *user_id) else {
+        return Ok(None);
+    };
     let mut session = new(state, &user, generation, &Next::ACCOUNT).await?;
     if forget_devices {
         session.devices = Some(Vec::new());
     } else {
         session.apps.clone_from(&current.session.apps);
     }
-    save(state, &session).await
+    save(state, &session).await.map(Some)
 }
 
 /// Ends the browser's session, if any, and returns the cookie that removes it.

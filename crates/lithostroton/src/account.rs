@@ -732,20 +732,26 @@ pub(crate) async fn password_submit(
     }
     tracing::info!(user_id = %current.user.user_id, "password changed");
     // other browsers signed in to these pages are signed out; this one gets a new session
-    let cookie = match session::restart_all(&state, &current, sign_out).await {
+    let cookie = match session::restart_all(&state, &current, new, sign_out).await {
         Ok(c) => c,
         Err(e) => return unavailable(&state, e),
     };
-    let mut message = format!(
-        "<p>{}</p>\n",
+    let signed_out = if sign_out {
+        sign_out_everything(&state, &current.user.user_id).await
+    } else {
+        String::new()
+    };
+    let Some(cookie) = cookie else {
+        tracing::info!(user_id = %current.user.user_id, "the password was changed again meanwhile");
+        return see_other(&Next::Account(AccountPage::Password).login_path(&state));
+    };
+    let message = format!(
+        "<p>{}</p>\n{signed_out}",
         t!(
             "Your password is changed. Use the new one from now on. Other browsers signed in to \
              these pages are signed out."
         )
     );
-    if sign_out {
-        message.push_str(&sign_out_everything(&state, &current.user.user_id).await);
-    }
     page(&state, &csrf, &current, t!("Password changed"), message)
         .cookie(Some(cookie))
         .render(&state)

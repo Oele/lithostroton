@@ -119,6 +119,9 @@ pub struct Device {
     /// A dehydrated device (MSC3814): no session, but one that an app keeps on the server to
     /// receive room keys while the user is signed out everywhere. The app replaces it by
     /// another every now and then, which signs no browser out.
+    ///
+    /// Never true of a device that someone is signed in as, also if it was a dehydrated one
+    /// before: browsers would stay signed in when it signs out.
     pub dehydrated: bool,
 }
 

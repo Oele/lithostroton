@@ -303,6 +303,7 @@ async fn an_app_that_replaces_its_dehydrated_device_signs_no_browser_out() {
 
     // it goes with all sessions, but is not counted as one
     lab.host.set_dehydrated_device(&lab.alice, "RESERVE3");
+    assert!(signed_in(&mut b).await);
     let page = b.get("account/password").await;
     let csrf = form_values(&page.body, "account/password", "new2")
         .into_iter()
@@ -346,5 +347,22 @@ async fn a_browser_without_an_app_is_signed_in_for_an_hour() {
     let r = b.post("account/sign-out", &fields).await;
     assert!(r.location().ends_with("/account/sessions"), "{}", r.body);
     assert_eq!(lab.host.device_ids(&lab.alice), ["PHONE"]);
+    assert!(!signed_in(&mut b).await);
+}
+
+#[tokio::test]
+async fn a_device_that_becomes_a_dehydrated_one_is_gone() {
+    let lab = Lab::new().await;
+    let client = lab.register_web().await;
+    let mut b = lab.browser();
+    b.sign_app_in(&client, "LAPTOP").await;
+    assert!(signed_in(&mut b).await);
+    lab.host.set_dehydrated_device(&lab.alice, "LAPTOP");
+    assert!(!signed_in(&mut b).await);
+    // and one that someone signs in as is a session like any other
+    b.login("login", "alice", PASSWORD).await;
+    password_login(&lab, "LAPTOP").await;
+    assert!(signed_in(&mut b).await);
+    end(&lab, "LAPTOP").await;
     assert!(!signed_in(&mut b).await);
 }

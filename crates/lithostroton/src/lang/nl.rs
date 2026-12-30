@@ -64,6 +64,20 @@ pub(super) const TEXTS: &[(&str, &str)] = &[
         "Met afmelden eindigt deze sessie. Het apparaat moet zich opnieuw aanmelden en kan tot die tijd geen nieuwe versleutelde berichten lezen.",
     ),
     ("Keep it", "Laten staan"),
+    ("Reserve device", "Reserveapparaat"),
+    ("Remove this device", "Dit apparaat verwijderen"),
+    (
+        "This is not a session. An app of yours keeps this device on the server, so that you can read messages that arrive while you are signed out everywhere. The app replaces it by itself.",
+        "Dit is geen sessie. Een app van jou bewaart dit apparaat op de server. Daarmee kun je later ook berichten lezen die binnenkomen terwijl je nergens aangemeld bent. De app vervangt het vanzelf.",
+    ),
+    (
+        "Remove the reserve device?",
+        "Het reserveapparaat verwijderen?",
+    ),
+    (
+        "You may then be unable to read messages that arrive while you are signed out everywhere, until an app makes a new one.",
+        "Berichten die binnenkomen terwijl je nergens aangemeld bent, kun je dan later misschien niet lezen. Dat geldt tot een app een nieuw reserveapparaat maakt.",
+    ),
     ("Sign out a session?", "Een sessie afmelden?"),
     ("Back to your sessions", "Terug naar je sessies"),
     ("Current password", "Huidig wachtwoord"),

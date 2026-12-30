@@ -58,6 +58,9 @@ impl Default for ManualClock {
     }
 }
 
+/// Not a [`User::credential_version`] of any host.
+const NOT_A_VERSION: &str = "lithocheck-not-a-version";
+
 struct UserRec {
     credential_version: String,
     password: String,
@@ -66,10 +69,22 @@ struct UserRec {
     wrong_passwords: usize,
 }
 
+impl UserRec {
+    /// The user, if they may sign in.
+    fn active(&self, user_id: &str) -> Option<User> {
+        (!self.deactivated).then(|| User {
+            user_id: user_id.to_owned(),
+            display_name: self.display_name.clone(),
+            credential_version: self.credential_version.clone(),
+        })
+    }
+}
+
 struct DeviceRec {
     display_name: Option<String>,
     client_id: Option<String>,
     scope: Option<String>,
+    dehydrated: bool,
 }
 
 struct AccessRec {
@@ -271,6 +286,20 @@ impl MemoryHost {
         ids
     }
 
+    /// Gives the user a dehydrated device instead of the one they had, as an app does.
+    pub fn set_dehydrated_device(&self, user_id: &str, device_id: &str) {
+        let mut s = self.lock();
+        s.devices.retain(|(u, _), d| u != user_id || !d.dehydrated);
+        let device = DeviceRec {
+            display_name: Some("Dehydrated device".to_owned()),
+            client_id: None,
+            scope: None,
+            dehydrated: true,
+        };
+        s.devices
+            .insert((user_id.to_owned(), device_id.to_owned()), device);
+    }
+
     /// The display name of a device.
     pub fn device_display_name(&self, user_id: &str, device_id: &str) -> Option<String> {
         self.lock()
@@ -290,24 +319,7 @@ impl MemoryHost {
         self.lock().cross_signing_resets.contains(user_id)
     }
 
-    fn password_and_version(&self, username: &str, password: &str) -> Option<(User, String)> {
-        let id = self.user_id(username);
-        let mut s = self.lock();
-        let u = s.users.get_mut(&id)?;
-        if u.deactivated || !crypto::ct_eq(u.password.as_bytes(), password.as_bytes()) {
-            u.wrong_passwords += 1;
-            return None;
-        }
-        Some((
-            User {
-                user_id: id,
-                display_name: u.display_name.clone(),
-            },
-            u.credential_version.clone(),
-        ))
-    }
-
-    fn open_session(&self, new: NewSession, version: Option<&str>) -> Result<Tokens, HostError> {
+    fn open_session(&self, new: NewSession) -> Result<Tokens, HostError> {
         let mut s = self.lock();
         if crate::admin::requested(&new.scope) && !s.allows_admin(&new.user_id, &new.client_id) {
             return Err(HostError::Refused(
@@ -317,7 +329,7 @@ impl MemoryHost {
         if !s
             .users
             .get(&new.user_id)
-            .is_some_and(|u| !u.deactivated && version.is_none_or(|v| v == u.credential_version))
+            .is_some_and(|u| !u.deactivated && u.credential_version == new.credential_version)
         {
             return Err(HostError::Refused(
                 "the account or its credentials have changed".into(),
@@ -336,6 +348,7 @@ impl MemoryHost {
                 display_name,
                 client_id: Some(new.client_id),
                 scope: Some(new.scope),
+                dehydrated: false,
             },
         );
         Ok(self.issue(&mut s, &new.user_id, &new.device_id, None))
@@ -416,9 +429,16 @@ impl Host for MemoryHost {
         username: &str,
         password: &str,
     ) -> Result<Option<User>, HostError> {
-        Ok(self
-            .password_and_version(username, password)
-            .map(|(user, _)| user))
+        let id = self.user_id(username);
+        let mut s = self.lock();
+        let Some(u) = s.users.get_mut(&id) else {
+            return Ok(None);
+        };
+        if u.deactivated || !crypto::ct_eq(u.password.as_bytes(), password.as_bytes()) {
+            u.wrong_passwords += 1;
+            return Ok(None);
+        }
+        Ok(u.active(&id))
     }
 
     async fn user(&self, user_id: &str) -> Result<Option<User>, HostError> {
@@ -426,15 +446,11 @@ impl Host for MemoryHost {
             .lock()
             .users
             .get(user_id)
-            .filter(|u| !u.deactivated)
-            .map(|u| User {
-                user_id: user_id.to_owned(),
-                display_name: u.display_name.clone(),
-            }))
+            .and_then(|u| u.active(user_id)))
     }
 
     async fn create_session(&self, new: NewSession) -> Result<Tokens, HostError> {
-        self.open_session(new, None)
+        self.open_session(new)
     }
 
     async fn token_status(&self, token: &str) -> Result<TokenStatus, HostError> {
@@ -484,6 +500,7 @@ impl Host for MemoryHost {
                 last_seen: None,
                 last_seen_ip: None,
                 client_id: rec.client_id.clone(),
+                dehydrated: rec.dehydrated,
             })
             .collect();
         devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
@@ -609,10 +626,11 @@ fn call<T>(r: Result<T, HostError>, what: &str) -> Result<T, ContractViolation> 
 
 /// Checks a [`Host`] against the contract Lithostroton relies on: password checks, session
 /// creation, token status, refresh rotation with the retry window and replay detection, and
-/// ending sessions. It needs an existing user who may sign in, with their password, and
-/// [`Host::authenticate`] to stand for a request made with an access token. It creates and
-/// ends sessions with device IDs starting `LITHOCHECK`, which hold `+` and `/` as the device IDs
-/// of sign-in with a QR code do. If the host offers [`crate::ExternalIdentities`], it also
+/// ending sessions, and a credential version that changes with the password. It needs an
+/// existing user who may sign in, with their password, and [`Host::authenticate`] to stand for a
+/// request made with an access token. It creates and ends sessions with device IDs starting
+/// `LITHOCHECK`, which hold `+` and `/` as the device IDs of sign-in with a QR code do. If the
+/// host has [`Host::set_password`], it changes the user's password and changes it back. If the host offers [`crate::ExternalIdentities`], it also
 /// checks that capability with this user; [`check_external_identities`] checks it with two.
 pub async fn check_host(
     host: &dyn Host,
@@ -641,9 +659,11 @@ pub async fn check_host(
         .is_none(),
         "check_password accepted an unknown user",
     )?;
+    let found = call(host.user(&user.user_id).await, "user")?
+        .ok_or_else(|| ContractViolation("user() does not find a user who signed in".into()))?;
     expect(
-        call(host.user(&user.user_id).await, "user")?.is_some(),
-        "user() does not find a user who signed in",
+        found.credential_version == user.credential_version,
+        "user() and check_password give different credential versions",
     )?;
 
     // matrix-rust-sdk's QR-code sign-in uses a key in standard base64 as the device ID
@@ -659,7 +679,15 @@ pub async fn check_host(
         client_id: "lithocheck-client".into(),
         client_name: Some("Lithostroton host check".into()),
         scope: format!("urn:matrix:client:api:* urn:matrix:client:device:{device}"),
+        credential_version: user.credential_version.clone(),
     };
+    expect_refused(
+        host,
+        &new,
+        NOT_A_VERSION,
+        "create_session accepted a wrong credential version",
+    )
+    .await?;
     let t1 = call(host.create_session(new.clone()).await, "create_session")?;
     expect(
         t1.access_token != t1.refresh_token,
@@ -802,10 +830,76 @@ pub async fn check_host(
         host.end_session(&user.user_id, &device).await,
         "end_session of an ended session",
     )?;
+
+    // a password change ends what was approved with the password before it
+    match host
+        .set_password(&user.user_id, &format!("{password}-lithocheck"))
+        .await
+    {
+        Ok(()) => {
+            let changed = call(host.user(&user.user_id).await, "user");
+            call(
+                host.set_password(&user.user_id, password).await,
+                "set_password back to the original password",
+            )?;
+            let back = call(host.user(&user.user_id).await, "user")?;
+            let versions: Vec<_> = [changed?, back]
+                .into_iter()
+                .flatten()
+                .map(|u| u.credential_version)
+                .collect();
+            expect(
+                versions.len() == 2
+                    && !versions.contains(&user.credential_version)
+                    && versions[0] != versions[1],
+                "the credential version does not become a new one with every password change",
+            )?;
+            expect_refused(
+                host,
+                &new,
+                &user.credential_version,
+                "create_session accepted the credential version from before a password change",
+            )
+            .await?;
+        }
+        Err(HostError::Unsupported) => {}
+        Err(e) => return Err(ContractViolation(format!("set_password failed: {e}"))),
+    }
     if let Some(ids) = host.external_identities() {
-        identities::check_alone(ids, &user.user_id).await?;
+        identities::check_alone(host, ids, &user.user_id).await?;
     }
     Ok(())
+}
+
+/// Checks that the host creates no session for this credential version.
+async fn expect_refused(
+    host: &dyn Host,
+    new: &NewSession,
+    version: &str,
+    what: &str,
+) -> Result<(), ContractViolation> {
+    let new = NewSession {
+        credential_version: version.to_owned(),
+        ..new.clone()
+    };
+    let (user, device) = (new.user_id.clone(), new.device_id.clone());
+    match host.create_session(new).await {
+        Err(HostError::Refused(_)) => {}
+        Err(e) => {
+            return Err(ContractViolation(format!(
+                "create_session with an old credential version failed, instead of refusing: {e}"
+            )));
+        }
+        Ok(_) => {
+            call(host.end_session(&user, &device).await, "end_session")?;
+            return Err(ContractViolation(what.to_owned()));
+        }
+    }
+    let devices = call(host.devices(&user).await, "devices")?;
+    expect(
+        !devices.iter().any(|d| d.device_id == device),
+        "a refused create_session left a device",
+    )
 }
 
 #[cfg(test)]
@@ -823,9 +917,11 @@ mod tests {
     async fn replay_after_use_is_reported() {
         let host = MemoryHost::new("example.org", Clock::system());
         let alice = host.add_user("alice", "pw");
+        let version = host.user(&alice).await.unwrap().unwrap().credential_version;
         let t1 = host
             .create_session(NewSession {
                 user_id: alice.clone(),
+                credential_version: version,
                 device_id: "D".into(),
                 client_id: "c".into(),
                 client_name: None,

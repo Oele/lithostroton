@@ -799,9 +799,8 @@ async fn user_code_guessing_by_post_is_rate_limited() {
     let lab = Lab::new().await;
     let client_id = lab.register_web().await;
     let mut b = lab.browser();
+    b.sign_app_in(&client_id, "WEB").await;
     let right = pending_device(&lab, &client_id).await;
-    let r = b.get(&right).await;
-    b.login(&r.location(), "alice", PASSWORD).await;
     let page = b.get(&right).await;
     let form = page
         .body
@@ -865,9 +864,12 @@ async fn browser_session_expires() {
     let lab = Lab::new().await;
     let client_id = lab.register_web().await;
     let mut b = lab.browser();
-    b.authorize_and_allow(&AuthParams::new(&client_id, "D", &Pkce::new()))
-        .await;
-    lab.clock.advance(Duration::from_secs(7 * 24 * 3600 + 1));
+    b.sign_app_in(&client_id, "D").await;
+    lab.clock.advance(Duration::from_secs(7 * 24 * 3600 - 1));
+    // what is added to the session on its last day does not make it longer
+    b.sign_app_in(&client_id, "E").await;
+    assert_eq!(b.get("account/").await.status, StatusCode::OK);
+    lab.clock.advance(Duration::from_secs(2));
     let r = b
         .get(&AuthParams::new(&client_id, "D", &Pkce::new()).url())
         .await;

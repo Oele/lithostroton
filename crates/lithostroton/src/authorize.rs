@@ -23,7 +23,7 @@ use crate::{
     login::{Next, bad_form, bad_form_back, is_ref, unavailable},
     pages::{self, Back, Page, esc, hidden},
     scope::{self, MatrixScope},
-    session,
+    session::{self, Approval, Current},
     state::AppState,
 };
 
@@ -64,11 +64,8 @@ pub(crate) struct CodeGrant {
     pub code_challenge: String,
     pub scope: String,
     pub device_id: String,
-    pub user_id: String,
-    #[serde(default)]
-    pub generation: Option<String>,
-    #[serde(default)]
-    pub credential_version: Option<String>,
+    #[serde(flatten)]
+    pub approval: Approval,
     /// It was exchanged, or is being: the session it made ends if the code comes again.
     #[serde(default)]
     pub used: bool,
@@ -305,7 +302,7 @@ pub(crate) async fn authorize(
     if create {
         return see_other(&next.register_path(&state));
     }
-    if current.is_none() || prompts.contains(&"login") {
+    if prompts.contains(&"login") || !current.is_some_and(|c| c.session.has_app()) {
         let mut path = next.login_path(&state);
         if let Some(user) = request.login_hint.as_deref().and_then(hint_username) {
             path.push_str("&username=");
@@ -360,6 +357,14 @@ pub(crate) async fn app_of(state: &AppState, next: &Next) -> Option<String> {
     }
 }
 
+/// Whether the user has to sign in before they answer the request `id`, though the browser is
+/// signed in.
+fn must_sign_in(request: &AuthRequest, current: &Current, id: &str) -> bool {
+    let session = &current.session;
+    !session.may_allow(id)
+        || (request.require_login && session.authenticated_for.as_deref() != Some(id))
+}
+
 /// The consent page of an authorization request (`GET /consent?req=`).
 pub(crate) async fn consent_form(
     State(state): State<AppState>,
@@ -380,7 +385,7 @@ pub(crate) async fn consent_form(
         Ok(None) => return see_other(&next.login_path(&state)),
         Err(e) => return unavailable(&state, e),
     };
-    if request.require_login && current.session.authenticated_for.as_deref() != Some(&id) {
+    if must_sign_in(&request, &current, &id) {
         return see_other(&next.login_path(&state));
     }
     let client = match client::find(&state, &request.client_id).await {
@@ -557,7 +562,7 @@ pub(crate) async fn consent_submit(
         Err(e) => return unavailable(&state, e),
     };
     let request = entry.value;
-    if request.require_login && current.session.authenticated_for.as_deref() != Some(id) {
+    if must_sign_in(&request, &current, id) {
         return see_other(&Next::Authorize(id.to_owned()).login_path(&state));
     }
     // Consume this request once the browser has satisfied its sign-in requirement.
@@ -618,7 +623,7 @@ pub(crate) async fn consent_submit(
             );
         }
     }
-    match issue_code(&state, &client, &request, &current.session).await {
+    match issue_code(&state, &client, &request, &current).await {
         Ok(code) => {
             tracing::info!(
                 client_id = %client.client_id,
@@ -642,7 +647,7 @@ async fn issue_code(
     state: &AppState,
     client: &Client,
     request: &AuthRequest,
-    session: &session::BrowserSession,
+    current: &Current,
 ) -> Result<String, OAuthError> {
     let grant = CodeGrant {
         client_id: client.client_id.clone(),
@@ -654,9 +659,7 @@ async fn issue_code(
         }
         .to_scope_string(),
         device_id: request.device_id.clone(),
-        user_id: session.user_id.clone(),
-        generation: session.generation.clone(),
-        credential_version: session.credential_version.clone(),
+        approval: current.approve_app(),
         used: false,
     };
     let expires = state.now() + state.config.lifetimes.authorization_code;

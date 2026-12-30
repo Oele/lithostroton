@@ -24,7 +24,8 @@ use crate::{
     lang::t,
     login::{Next, bad_form_back, unavailable},
     pages::{self, Back, FormError, Page, esc, field, form_alert, hidden},
-    scope, session,
+    scope,
+    session::{self, Approval},
     state::{AppState, Poll},
     token::{authenticate_client, start_session},
 };
@@ -47,13 +48,7 @@ const POLL_LENIENCY: Duration = Duration::from_secs(1);
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum GrantStatus {
     Pending,
-    Approved {
-        user_id: String,
-        #[serde(default)]
-        generation: Option<String>,
-        #[serde(default)]
-        credential_version: Option<String>,
-    },
+    Approved(Approval),
     Denied,
 }
 
@@ -224,11 +219,7 @@ pub(crate) async fn device_code_grant(
             forget_poll(state, &key);
             Err(OAuthError::access_denied("The user denied access."))
         }
-        GrantStatus::Approved {
-            user_id,
-            generation,
-            credential_version,
-        } => {
+        GrantStatus::Approved(approval) => {
             // taken: of two polls at once, one gets the tokens
             if state
                 .store
@@ -239,19 +230,11 @@ pub(crate) async fn device_code_grant(
                 return Err(OAuthError::invalid_grant("the device code is not valid"));
             }
             forget_poll(state, &key);
-            let tokens = start_session(
-                state,
-                client,
-                &user_id,
-                &grant.device_id,
-                &grant.scope,
-                generation.as_deref(),
-                credential_version.as_deref(),
-            )
-            .await?;
+            let tokens =
+                start_session(state, client, &grant.device_id, &grant.scope, &approval).await?;
             tracing::info!(
                 client_id = %client.client_id,
-                user_id = %user_id,
+                user_id = %approval.user_id,
                 device_id = %grant.device_id,
                 "device code exchanged"
             );
@@ -392,8 +375,8 @@ pub(crate) async fn link_form(
     let grant = read.value;
     let next = Next::Link(code.clone());
     let current = match session::current(&state, &headers).await {
-        Ok(Some(c)) => c,
-        Ok(None) => return see_other(&next.login_path(&state)),
+        Ok(Some(c)) if c.session.may_allow(&code) => c,
+        Ok(_) => return see_other(&next.login_path(&state)),
         Err(e) => return unavailable(&state, e),
     };
     let client = match client::find(&state, &grant.client_id).await {
@@ -488,8 +471,8 @@ pub(crate) async fn link_submit(
         return bad_form_back(&state, entry());
     };
     let current = match session::current(&state, &headers).await {
-        Ok(Some(c)) => c,
-        Ok(None) => return see_other(&Next::Link(code).login_path(&state)),
+        Ok(Some(c)) if c.session.may_allow(&code) => c,
+        Ok(_) => return see_other(&Next::Link(code).login_path(&state)),
         Err(e) => return unavailable(&state, e),
     };
     // The same limit as on the code page: a signed-in user could guess codes here too. Its
@@ -532,11 +515,7 @@ pub(crate) async fn link_submit(
     let allow = form.get("action") == Some("allow");
     let mut grant = read.value.clone();
     grant.status = if allow {
-        GrantStatus::Approved {
-            user_id: current.user.user_id.clone(),
-            generation: current.session.generation.clone(),
-            credential_version: current.session.credential_version.clone(),
-        }
+        GrantStatus::Approved(current.approve_device())
     } else {
         GrantStatus::Denied
     };

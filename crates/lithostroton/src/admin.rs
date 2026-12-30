@@ -31,13 +31,9 @@ pub trait AdminAuthorization: Send + Sync {
     async fn allows(&self, user_id: &str, client_id: &str) -> Result<bool, HostError>;
 
     /// In the same transaction as issuing the tokens, recheck user and client eligibility,
-    /// active account state, and the supplied credential version (when present).
-    /// Save the exact scope with the session. Refuse the entire grant if any check fails.
-    async fn create_admin_session(
-        &self,
-        new: NewSession,
-        credential_version: Option<&str>,
-    ) -> Result<Tokens, HostError>;
+    /// active account state, and the credential version, as [`crate::Host::create_session`]
+    /// does. Save the exact scope with the session. Refuse the entire grant if any check fails.
+    async fn create_admin_session(&self, new: NewSession) -> Result<Tokens, HostError>;
 
     /// Refresh only a live administrative session of this client. Recheck user and client
     /// policy and the session's scope atomically with rotation, including on retries.

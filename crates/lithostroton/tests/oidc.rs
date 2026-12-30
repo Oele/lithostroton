@@ -420,10 +420,10 @@ fn identity(p: &Provider, subject: &str) -> VerifiedIdentity {
 
 /// Links the provider's identity `subject` to `user_id`, as the host's provisioning can.
 async fn link(lab: &Lab, p: &Provider, user_id: &str, subject: &str) {
-    let revision = lab.host.account_revision(user_id).await.unwrap().unwrap();
+    let user = lab.host.user(user_id).await.unwrap().unwrap();
     assert!(
         lab.host
-            .link(user_id, &identity(p, subject), &revision)
+            .link(user_id, &identity(p, subject), &user.credential_version)
             .await
             .unwrap()
     );
@@ -756,6 +756,23 @@ async fn a_forced_login_needs_a_fresh_authentication_upstream() {
     p.defect(Defect::None);
     let callback = begin(&mut browser, &login, "login").await;
     assert_eq!(browser.get(&callback).await.status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn an_external_sign_in_answers_the_request_it_was_for() {
+    let p = provider(None, Key::ed(1, "lab-key")).await;
+    let lab = lab(&p).await;
+    link(&lab, &p, &lab.alice, SUBJECT).await;
+    let client = lab.register_web().await;
+    let mut browser = lab.browser();
+    let request = AuthParams::new(&client, "EXTERNAL", &Pkce::new()).url();
+    let login = browser.get(&request).await.location();
+    let callback = begin(&mut browser, &login, "login").await;
+    let consent = browser.get(&callback).await.location();
+    let page = browser.get(&consent).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.location());
+    let r = browser.answer_consent(&page, "allow").await;
+    assert!(callback_params(&r.location()).contains_key("code"));
 }
 
 #[tokio::test]

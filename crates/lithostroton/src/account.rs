@@ -19,7 +19,7 @@ use serde::Deserialize;
 use crate::{
     client,
     form::Params,
-    host::{AccountDeactivation, Device, HostError},
+    host::{AccountDeactivation, Device, HostError, User},
     http_util::{Csrf, MONTHS, Peer, SESSION_COOKIE, check_form, civil, see_other, set_cookie},
     lang::{Lang, t},
     login::{AccountPage, Next, bad_form_back, is_device_ref, unavailable, username_key},
@@ -309,18 +309,32 @@ pub(crate) async fn profile_submit(
 
 async fn client_name(state: &AppState, client_id: Option<&str>) -> Option<String> {
     let id = client_id?;
-    client::find(state, id)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|c| c.metadata.shown_name())
+    match client::find(state, id).await {
+        Ok(client) => client?.metadata.shown_name(),
+        Err(e) => {
+            tracing::warn!(error = ?e, "an account page does not say which app a session is of");
+            None
+        }
+    }
 }
 
 fn session_name(d: &Device) -> String {
+    if d.dehydrated {
+        // its own name is an app's word for it
+        return t!("Reserve device").to_owned();
+    }
     d.display_name
         .clone()
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| t!("A session without a name").to_owned())
+}
+
+fn sign_out_label(d: &Device) -> &'static str {
+    if d.dehydrated {
+        t!("Remove this device")
+    } else {
+        t!("Sign out this session")
+    }
 }
 
 async fn session_details(state: &AppState, d: &Device) -> String {
@@ -351,7 +365,19 @@ async fn session_details(state: &AppState, d: &Device) -> String {
             esc(ip)
         ));
     }
-    format!("<dl>\n{rows}</dl>\n")
+    let what = if d.dehydrated {
+        format!(
+            "<p>{}</p>\n",
+            t!(
+                "This is not a session. An app of yours keeps this device on the server, so that \
+                 you can read messages that arrive while you are signed out everywhere. The app \
+                 replaces it by itself."
+            )
+        )
+    } else {
+        String::new()
+    };
+    format!("{what}<dl>\n{rows}</dl>\n")
 }
 
 /// `GET /account/sessions`
@@ -370,7 +396,7 @@ pub(crate) async fn sessions(State(state): State<AppState>, headers: HeaderMap) 
         list.push_str(&format!(
             "<li class=\"card\"><h2>{name}</h2>\n{details}\
              <p><a href=\"{signout}\">{sign_out}</a></p></li>\n",
-            sign_out = t!("Sign out this session"),
+            sign_out = sign_out_label(d),
             name = esc(&session_name(d)),
             details = session_details(&state, d).await,
             signout = esc(&account_path(
@@ -451,7 +477,7 @@ pub(crate) async fn session_view(
     let body = format!(
         "<div class=\"card\"><h2>{name}</h2>\n{details}</div>\n\
          <p><a href=\"{signout}\">{sign_out}</a></p>\n",
-        sign_out = t!("Sign out this session"),
+        sign_out = sign_out_label(&device),
         name = esc(&session_name(&device)),
         details = session_details(&state, &device).await,
         signout = esc(&account_path(
@@ -481,17 +507,30 @@ pub(crate) async fn sign_out_form(
         Ok(None) => return no_such_session(&state, &csrf, &current),
         Err(e) => return unavailable(&state, e),
     };
+    let (title, consequence) = if device.dehydrated {
+        (
+            t!("Remove the reserve device?"),
+            t!(
+                "You may then be unable to read messages that arrive while you are signed out \
+                 everywhere, until an app makes a new one."
+            ),
+        )
+    } else {
+        (
+            t!("Sign out a session?"),
+            t!(
+                "Signing out ends this session: the device will need to sign in again, and it \
+                 can no longer read new encrypted messages until it does."
+            ),
+        )
+    };
     let body = format!(
         "<div class=\"card\"><h2>{name}</h2>\n{details}</div>\n\
          <p>{consequence}</p>\n\
          <div class=\"actions\"><form method=\"post\" action=\"{action}\">{csrf}{device}\
          <button type=\"submit\" class=\"danger\">{sign_out}</button></form>\n\
          <a href=\"{back}\">{keep}</a></div>\n",
-        consequence = t!(
-            "Signing out ends this session: the device will need to sign in again, and it can \
-             no longer read new encrypted messages until it does."
-        ),
-        sign_out = t!("Sign out this session"),
+        sign_out = sign_out_label(&device),
         keep = t!("Keep it"),
         name = esc(&session_name(&device)),
         details = session_details(&state, &device).await,
@@ -500,7 +539,7 @@ pub(crate) async fn sign_out_form(
         device = hidden("device_id", &device.device_id),
         back = esc(&account_path(&state, AccountPage::Sessions)),
     );
-    page(&state, &csrf, &current, t!("Sign out a session?"), body).render(&state)
+    page(&state, &csrf, &current, title, body).render(&state)
 }
 
 /// `POST /account/sign-out`
@@ -528,6 +567,9 @@ pub(crate) async fn sign_out_submit(
         Ok(Some(_)) => {}
         Ok(None) => return no_such_session(&state, &csrf, &current),
         Err(e) => return unavailable(&state, e),
+    }
+    if let Err(e) = session::sign_out_here(&state, &current, device_id).await {
+        return unavailable(&state, e);
     }
     if let Err(e) = state
         .host
@@ -602,14 +644,14 @@ pub(crate) async fn password_form(State(state): State<AppState>, headers: Header
 /// The password field of the forms that ask for it to confirm, for the errors about it.
 const PASSWORD: &[&str] = &["password"];
 
-/// Checks the password of the signed-in user, rate-limited like the sign-in form. `Err` is the
-/// message for the user.
+/// Checks the password of the signed-in user, rate-limited like the sign-in form, and gives
+/// the user it is of. `Err` is the message for the user.
 pub(crate) async fn confirm_password(
     state: &AppState,
     peer: &Peer,
     user_id: &str,
     password: Option<&str>,
-) -> Result<(), Result<&'static str, HostError>> {
+) -> Result<User, Result<&'static str, HostError>> {
     let Some(password) = password else {
         return Err(Ok(t!("Enter your password.")));
     };
@@ -623,7 +665,7 @@ pub(crate) async fn confirm_password(
         return Err(Ok(t!("Too many attempts. Wait a minute and try again.")));
     }
     match state.host.check_password(user_id, password).await {
-        Ok(Some(u)) if u.user_id == user_id => Ok(()),
+        Ok(Some(u)) if u.user_id == user_id => Ok(u),
         Ok(_) => Err(Ok(t!("That password is not right."))),
         Err(e) => Err(Err(e)),
     }
@@ -674,7 +716,7 @@ pub(crate) async fn password_submit(
         return refuse(FormError::about(NEW, &message));
     }
     match confirm_password(&state, &peer, &current.user.user_id, form.get("current")).await {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(Ok(msg)) => return refuse(FormError::about(&["current"], msg)),
         Err(Err(e)) => return unavailable(&state, e),
     }
@@ -690,20 +732,26 @@ pub(crate) async fn password_submit(
     }
     tracing::info!(user_id = %current.user.user_id, "password changed");
     // other browsers signed in to these pages are signed out; this one gets a new session
-    let cookie = match session::restart_all(&state, &headers, &current.user.user_id).await {
+    let cookie = match session::restart_all(&state, &current, new, sign_out).await {
         Ok(c) => c,
         Err(e) => return unavailable(&state, e),
     };
-    let mut message = format!(
-        "<p>{}</p>\n",
+    let signed_out = if sign_out {
+        sign_out_everything(&state, &current.user.user_id).await
+    } else {
+        String::new()
+    };
+    let Some(cookie) = cookie else {
+        tracing::info!(user_id = %current.user.user_id, "the password was changed again meanwhile");
+        return see_other(&Next::Account(AccountPage::Password).login_path(&state));
+    };
+    let message = format!(
+        "<p>{}</p>\n{signed_out}",
         t!(
             "Your password is changed. Use the new one from now on. Other browsers signed in to \
              these pages are signed out."
         )
     );
-    if sign_out {
-        message.push_str(&sign_out_everything(&state, &current.user.user_id).await);
-    }
     page(&state, &csrf, &current, t!("Password changed"), message)
         .cookie(Some(cookie))
         .render(&state)
@@ -730,7 +778,9 @@ async fn sign_out_everything(state: &AppState, user_id: &str) -> String {
         }
     };
     let mut failed = 0;
+    let mut sessions = 0;
     for d in &devices {
+        sessions += usize::from(!d.dehydrated);
         if let Err(e) = state.host.end_session(user_id, &d.device_id).await {
             tracing::error!(error = %e, device_id = d.device_id, "signing out a session failed");
             failed += 1;
@@ -742,8 +792,8 @@ async fn sign_out_everything(state: &AppState, user_id: &str) -> String {
         failed,
         "sessions signed out after a password change"
     );
-    match (devices.len() - failed, failed) {
-        (_, 0) if devices.is_empty() => format!("<p>{}</p>\n", t!("No sessions were signed in.")),
+    match (sessions, failed) {
+        (0, 0) => format!("<p>{}</p>\n", t!("No sessions were signed in.")),
         (1, 0) => format!("<p>{}</p>\n", t!("Your one session is signed out.")),
         (n, 0) => format!(
             "<p>{}</p>\n",
@@ -864,7 +914,7 @@ pub(crate) async fn deactivate_submit(
         Some(_) => return back(),
     };
     match confirm_password(&state, &peer, user_id, form.get("password")).await {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(Ok(msg)) => {
             return deactivation_page(
                 &state,
@@ -987,7 +1037,7 @@ pub(crate) async fn cross_signing_submit(
     }
     let csrf = Csrf::of(&state, &headers);
     match confirm_password(&state, &peer, &current.user.user_id, form.get("password")).await {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(Ok(msg)) => {
             return cross_signing_page(
                 &state,

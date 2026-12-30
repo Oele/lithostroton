@@ -35,26 +35,23 @@ pub trait ExternalIdentities: Send + Sync {
     /// All linked (issuer, subject) pairs for this local user.
     async fn linked(&self, user_id: &str) -> Result<Vec<(String, String)>, HostError>;
 
-    /// A non-secret revision of the account's credentials. Change it with the password
-    /// and on deactivation. An inactive account returns None.
-    async fn account_revision(&self, user_id: &str) -> Result<Option<String>, HostError>;
-
-    /// Atomically check the active user's revision and link this verified identity.
-    /// Return false on stale revision or if another local user already owns the tuple.
+    /// Atomically check that the user is active and still has this
+    /// [`User::credential_version`], and link this verified identity. Return false for an older
+    /// version or if another local user already owns the tuple.
     async fn link(
         &self,
         user_id: &str,
         identity: &VerifiedIdentity,
-        expected_revision: &str,
+        credential_version: &str,
     ) -> Result<bool, HostError>;
 
-    /// Atomically check the revision and remove only this user's exact link.
+    /// Atomically check the credential version and remove only this user's exact link.
     async fn unlink(
         &self,
         user_id: &str,
         issuer: &str,
         subject: &str,
-        expected_revision: &str,
+        credential_version: &str,
     ) -> Result<bool, HostError>;
 }
 
@@ -186,25 +183,15 @@ enum Unconfirmed {
     Response(Box<Response>),
 }
 
+/// Checks the Matrix password; gives the version of the credentials it belongs to.
 async fn confirm(
     state: &AppState,
-    host: &dyn ExternalIdentities,
     peer: &Peer,
     user_id: &str,
     form: &Params,
 ) -> Result<String, Unconfirmed> {
-    let revision = match host.account_revision(user_id).await {
-        Ok(Some(v)) => v,
-        Ok(None) => {
-            return Err(Unconfirmed::Response(Box::new(bad_form_back(
-                state,
-                identities_back(state),
-            ))));
-        }
-        Err(e) => return Err(Unconfirmed::Response(Box::new(unavailable(state, e)))),
-    };
     match account::confirm_password(state, peer, user_id, form.get("current")).await {
-        Ok(()) => Ok(revision),
+        Ok(user) => Ok(user.credential_version),
         Err(Ok(message)) => Err(Unconfirmed::Message(message)),
         Err(Err(e)) => Err(Unconfirmed::Response(Box::new(unavailable(state, e)))),
     }
@@ -347,7 +334,7 @@ pub(crate) async fn unlink(
         return bad_form_back(&state, identities_back(&state));
     };
     let user_id = &current.user.user_id;
-    let revision = match confirm(&state, host, &peer, user_id, &form).await {
+    let revision = match confirm(&state, &peer, user_id, &form).await {
         Ok(v) => v,
         Err(Unconfirmed::Message(message)) => {
             let refusal = Refusal::Unlink { issuer, subject };
@@ -456,7 +443,7 @@ pub(crate) async fn start(
                 return bad_form_back(&state, back());
             };
             let user_id = current.user.user_id.clone();
-            let revision = match confirm(&state, host, &peer, &user_id, &form).await {
+            let revision = match confirm(&state, &peer, &user_id, &form).await {
                 Ok(v) => v,
                 Err(Unconfirmed::Message(message)) => {
                     return identities_refused(
@@ -810,8 +797,7 @@ async fn complete(state: &AppState, id: &str, headers: &HeaderMap, query: &str) 
                 Err(e) => return failed("homeserver error", e.into()),
             };
             let next = Next::parse(Some(&next));
-            let authenticated_for = next.authorization_request().filter(|_| pending.force_login);
-            let cookie = match session::start(state, &user.user_id, authenticated_for).await {
+            let cookie = match session::start(state, &user, &next, pending.force_login).await {
                 Ok(c) => c,
                 Err(e) => return failed("session error", e.into()),
             };

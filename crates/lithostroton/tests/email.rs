@@ -698,12 +698,7 @@ async fn recovery_shows_the_external_accounts_that_can_still_sign_in() {
     let mut account = signed_in(&lab).await;
     add_address(&lab, &mut account).await;
     // linked by someone who knew the old password
-    let revision = lab
-        .host
-        .account_revision(&lab.alice)
-        .await
-        .unwrap()
-        .unwrap();
+    let alice = lab.host.user(&lab.alice).await.unwrap().unwrap();
     let identity = VerifiedIdentity {
         issuer: "https://id.example.com".into(),
         subject: "subject-of-the-intruder".into(),
@@ -713,7 +708,7 @@ async fn recovery_shows_the_external_accounts_that_can_still_sign_in() {
     };
     assert!(
         lab.host
-            .link(&lab.alice, &identity, &revision)
+            .link(&lab.alice, &identity, &alice.credential_version)
             .await
             .unwrap()
     );
@@ -743,7 +738,7 @@ async fn recovery_shows_the_external_accounts_that_can_still_sign_in() {
 }
 
 #[tokio::test]
-async fn withdrawing_email_support_expires_versioned_browser_sessions_and_grants() {
+async fn browser_sessions_and_codes_outlive_email_support() {
     let lab = lab_with_email().await;
     let client = lab.register_web().await;
     let pkce = Pkce::new();
@@ -752,11 +747,7 @@ async fn withdrawing_email_support_expires_versioned_browser_sessions_and_grants
         .authorize_and_allow(&AuthParams::new(&client, "DEVICE", &pkce))
         .await;
     lab.host.disable_account_email();
-    assert_eq!(browser.get("account/").await.status, StatusCode::SEE_OTHER);
+    assert_eq!(browser.get("account/").await.status, StatusCode::OK);
     let r = exchange(&lab, &code, &client, WEB_REDIRECT, &pkce.verifier).await;
-    assert_eq!(r.json()["error"], "invalid_grant");
-    assert_eq!(
-        browser.login("login", "alice", PASSWORD).await.status,
-        StatusCode::SEE_OTHER
-    );
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
 }

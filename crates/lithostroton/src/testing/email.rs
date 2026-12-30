@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use super::{HostError, MemoryHost, Ordering, SystemTime};
-use crate::{AccountEmail, EmailCode, EmailVerification, NewSession, Tokens, User, crypto};
+use crate::{AccountEmail, EmailCode, EmailVerification, crypto};
 use async_trait::async_trait;
 
 #[derive(PartialEq, Eq)]
@@ -76,7 +76,7 @@ impl MemoryHost {
         self.email_enabled.store(true, Ordering::Relaxed);
     }
 
-    /// Simulate a host withdrawing its email and credential-version support.
+    /// Simulate a host withdrawing its email support.
     pub fn disable_account_email(&self) {
         self.email_enabled.store(false, Ordering::Relaxed);
     }
@@ -92,31 +92,6 @@ impl MemoryHost {
 
 #[async_trait]
 impl AccountEmail for MemoryHost {
-    async fn check_password_versioned(
-        &self,
-        username: &str,
-        password: &str,
-    ) -> Result<Option<(User, String)>, HostError> {
-        Ok(self.password_and_version(username, password))
-    }
-
-    async fn credential_version(&self, user_id: &str) -> Result<Option<String>, HostError> {
-        Ok(self
-            .lock()
-            .users
-            .get(user_id)
-            .filter(|u| !u.deactivated)
-            .map(|u| u.credential_version.clone()))
-    }
-
-    async fn create_session_versioned(
-        &self,
-        new: NewSession,
-        version: &str,
-    ) -> Result<Tokens, HostError> {
-        self.open_session(new, Some(version))
-    }
-
     async fn addresses(&self, user_id: &str) -> Result<Vec<String>, HostError> {
         let s = self.lock();
         let mut addresses: Vec<_> = s
@@ -277,7 +252,7 @@ impl AccountEmail for MemoryHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Host, testing::ManualClock};
+    use crate::{Host, NewSession, User, testing::ManualClock};
     use std::time::Duration;
 
     fn code(now: SystemTime) -> EmailCode {
@@ -342,8 +317,8 @@ mod tests {
         let now = clock.clock().now();
         let host = MemoryHost::new("example.org", clock.clock());
         let alice = host.add_user("alice", "previous password");
-        let (_, version) = host
-            .check_password_versioned(&alice, "previous password")
+        let before = host
+            .check_password(&alice, "previous password")
             .await
             .unwrap()
             .unwrap();
@@ -367,24 +342,20 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let device = NewSession {
+        let device = |user: &User| NewSession {
             user_id: alice.clone(),
             device_id: "D".into(),
             client_id: "c".into(),
             client_name: None,
             scope: "s".into(),
+            credential_version: user.credential_version.clone(),
         };
-        assert!(
-            host.create_session_versioned(device.clone(), &version)
-                .await
-                .is_err()
-        );
-        let new_version = host.credential_version(&alice).await.unwrap().unwrap();
-        assert_ne!(version, new_version);
-        assert!(
-            host.create_session_versioned(device, &new_version)
-                .await
-                .is_ok()
-        );
+        assert!(matches!(
+            host.create_session(device(&before)).await,
+            Err(HostError::Refused(_))
+        ));
+        let after = host.user(&alice).await.unwrap().unwrap();
+        assert_ne!(before.credential_version, after.credential_version);
+        assert!(host.create_session(device(&after)).await.is_ok());
     }
 }

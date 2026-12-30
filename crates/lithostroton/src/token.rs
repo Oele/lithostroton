@@ -19,6 +19,7 @@ use crate::{
     host::{NewSession, TokenKind, TokenStatus, Tokens},
     http_util::Peer,
     scope::same_scope,
+    session::{self, Approval},
     state::AppState,
 };
 
@@ -165,13 +166,13 @@ async fn authorization_code(
     {
         state
             .host
-            .end_session(&grant.user_id, &grant.device_id)
+            .end_session(&grant.approval.user_id, &grant.device_id)
             .await?;
         return Err(OAuthError::invalid_grant("the code is not valid"));
     }
     tracing::info!(
         client_id = %client.client_id,
-        user_id = %grant.user_id,
+        user_id = %grant.approval.user_id,
         device_id = %grant.device_id,
         "authorization code exchanged"
     );
@@ -191,13 +192,13 @@ async fn use_code(state: &AppState, key: &str) -> Result<CodeGrant, OAuthError> 
             // (RFC 6749 section 4.1.2). Taken, so that this happens once.
             if let Some(used) = state.store.take::<CodeGrant>(KIND_CODE, key).await? {
                 tracing::warn!(
-                    user_id = %used.user_id,
+                    user_id = %used.approval.user_id,
                     device_id = %used.device_id,
                     "an authorization code was used twice: ending the session it made"
                 );
                 state
                     .host
-                    .end_session(&used.user_id, &used.device_id)
+                    .end_session(&used.approval.user_id, &used.device_id)
                     .await?;
             }
             return Err(invalid());
@@ -251,11 +252,9 @@ async fn exchange_code(
     start_session(
         state,
         client,
-        &grant.user_id,
         &grant.device_id,
         &grant.scope,
-        grant.generation.as_deref(),
-        grant.credential_version.as_deref(),
+        &grant.approval,
     )
     .await
 }
@@ -264,19 +263,22 @@ async fn exchange_code(
 pub(crate) async fn start_session(
     state: &AppState,
     client: &Client,
-    user_id: &str,
     device_id: &str,
     scope: &str,
-    generation: Option<&str>,
-    credential_version: Option<&str>,
+    approval: &Approval,
 ) -> Result<Tokens, OAuthError> {
-    if crate::session::generation(state, user_id).await?.as_deref() != generation {
+    let user_id = &approval.user_id;
+    if session::generation(state, user_id).await? != approval.generation {
         return Err(OAuthError::invalid_grant(
             "the approving session was revoked",
         ));
     }
-    if state.host.user(user_id).await?.is_none() {
+    let Some(user) = state.host.user(user_id).await? else {
         return Err(OAuthError::invalid_grant("the user can no longer sign in"));
+    };
+    // the host checks it again as it creates the session
+    if approval.credential_version.as_ref() != Some(&user.credential_version) {
+        return Err(OAuthError::invalid_grant("sign in again"));
     }
     let new = NewSession {
         user_id: user_id.to_owned(),
@@ -284,24 +286,19 @@ pub(crate) async fn start_session(
         client_id: client.client_id.clone(),
         client_name: client.metadata.shown_name(),
         scope: scope.to_owned(),
+        credential_version: user.credential_version,
     };
     client::keep(state, client).await?;
-    if crate::admin::requested(scope) {
+    let tokens = if crate::admin::requested(scope) {
         let admin = admin_policy(state, user_id, &client.client_id).await?;
-        if state.host.account_email().is_some() != credential_version.is_some() {
-            return Err(OAuthError::invalid_grant("sign in again"));
-        }
-        return Ok(admin.create_admin_session(new, credential_version).await?);
+        admin.create_admin_session(new).await?
+    } else {
+        state.host.create_session(new).await?
+    };
+    if let Some(browser) = &approval.browser {
+        session::let_in(state, browser, device_id).await?;
     }
-    match state.host.account_email() {
-        Some(mail) => {
-            let version =
-                credential_version.ok_or_else(|| OAuthError::invalid_grant("sign in again"))?;
-            Ok(mail.create_session_versioned(new, version).await?)
-        }
-        None if credential_version.is_none() => Ok(state.host.create_session(new).await?),
-        None => Err(OAuthError::invalid_grant("sign in again")),
-    }
+    Ok(tokens)
 }
 
 /// The host's administrator policy, if it still lets this user give this client administrator

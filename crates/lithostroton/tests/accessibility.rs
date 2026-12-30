@@ -11,7 +11,8 @@ use std::collections::{HashMap, HashSet};
 use common::*;
 use http::StatusCode;
 use lithostroton::{
-    ExternalIdentities, OidcProvider, RateLimit, RateLimits, RegistrationTerms, VerifiedIdentity,
+    ExternalIdentities, Host, OidcProvider, RateLimit, RateLimits, RegistrationTerms,
+    VerifiedIdentity,
 };
 
 type Attrs = HashMap<String, String>;
@@ -995,12 +996,7 @@ async fn too_many_recovery_attempts_is_an_error_about_the_reset_form() {
 /// The lab of [`full_lab`] with alice's account linked to an identity at its provider.
 async fn linked_lab() -> Lab {
     let lab = full_lab().await;
-    let revision = lab
-        .host
-        .account_revision(&lab.alice)
-        .await
-        .unwrap()
-        .unwrap();
+    let alice = lab.host.user(&lab.alice).await.unwrap().unwrap();
     let identity = VerifiedIdentity {
         issuer: "https://id.example.com".into(),
         subject: "alices-subject".into(),
@@ -1010,7 +1006,7 @@ async fn linked_lab() -> Lab {
     };
     assert!(
         lab.host
-            .link(&lab.alice, &identity, &revision)
+            .link(&lab.alice, &identity, &alice.credential_version)
             .await
             .unwrap()
     );
@@ -1244,10 +1240,10 @@ async fn closed_registration_points_to_sign_in_for_the_same_request() {
 async fn device_answer_errors_come_back_on_the_code_page() {
     let lab = Lab::new().await;
     let mut b = lab.browser();
-    b.login("login?next=account", "alice", PASSWORD).await;
+    let client_id = lab.register_web().await;
+    b.sign_app_in(&client_id, "WEB").await;
     let page = b.get("link?code=BBBBBBBB").await;
     assert_eq!(page.status, StatusCode::NOT_FOUND);
-    let client_id = lab.register_web().await;
     let d = lab
         .post_form(
             "oauth2/device",

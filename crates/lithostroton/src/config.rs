@@ -116,8 +116,13 @@ pub struct Lifetimes {
     /// The least time between two polls of a device code (RFC 8628 `interval`). Five
     /// seconds, the RFC's default.
     pub device_poll_interval: Duration,
-    /// A signed-in browser. Seven days.
+    /// A signed-in browser, for as long as an app that it let in is signed in. Its session ends
+    /// before that when a device of the account signs out ([`crate::Host::devices`]), or the
+    /// password changes. Seven days.
     pub browser_session: Duration,
+    /// A signed-in browser that let no app in, or whose apps are signed out: it is only for the
+    /// account pages, and people forget to sign out of those. One hour.
+    pub browser_session_without_app: Duration,
 }
 
 impl Default for Lifetimes {
@@ -129,6 +134,7 @@ impl Default for Lifetimes {
             device_code: Duration::from_secs(10 * 60),
             device_poll_interval: Duration::from_secs(5),
             browser_session: Duration::from_secs(7 * 24 * 3600),
+            browser_session_without_app: Duration::from_secs(3600),
         }
     }
 }
@@ -312,6 +318,10 @@ impl Config {
             (l.device_code, "the device code lifetime"),
             (l.device_poll_interval, "the device poll interval"),
             (l.browser_session, "the browser session lifetime"),
+            (
+                l.browser_session_without_app,
+                "the lifetime of a browser session without an app",
+            ),
             (self.rendezvous.lifetime, "the rendezvous session lifetime"),
         ] {
             if d.is_zero() {

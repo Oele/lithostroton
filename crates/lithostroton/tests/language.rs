@@ -158,7 +158,9 @@ async fn a_new_account_is_said_to_exist_before_the_app_is_allowed() {
 
     // the next request in that browser is not the one the account was created for
     let second = AuthParams::new(&client_id, "DEV2", &pkce);
-    let page = b.authorize_to_consent(&second).await;
+    let r = b.get(&second.url()).await;
+    let r = b.login(&r.location(), "anna", PASSWORD).await;
+    let page = b.get(&r.location()).await;
     assert!(
         page.body
             .contains("Signed in as <strong class=\"uri\">@anna:example.org")
